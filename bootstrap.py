@@ -7,38 +7,41 @@ import json
 import os
 import shutil
 import subprocess
-import sys
 from pathlib import Path
 
-from scripts.machine import get_machine, get_scratch_root
+from scripts.machine import (
+    get_machine,
+    get_scratch_root,
+    get_bomd_environment,
+    get_miniforge_module,
+    get_machine_module,
+    get_bomd_partition,
+    get_bomd_qos,
+)
 
 
 ROOT = Path(__file__).resolve().parent
 
 
+# ============================================================
+# JSON
+# ============================================================
+
 def load_json(path):
-    return json.loads(Path(path).read_text())
+    return json.loads(
+        Path(path).read_text()
+    )
 
 
 # ============================================================
-# MACHINE CONFIGURATION
+# MACHINE
 # ============================================================
 
 def get_machine_config(cfg):
-    """
-    Return:
-
-        machine name
-        machine-specific configuration
-    """
-
     return get_machine(cfg)
 
 
 def scratch_root(cfg):
-    """
-    Return the machine-specific bootstrap scratch directory.
-    """
 
     return (
         get_scratch_root(cfg)
@@ -48,36 +51,147 @@ def scratch_root(cfg):
 
 
 # ============================================================
-# SLURM CONFIGURATION
+# CONDA / PYTHON ENVIRONMENT
 # ============================================================
 
-def get_bomd_slurm_settings(cfg):
-    """
-    Read the BOMD partition/QOS from configs/machines.json.
-    """
+def conda_environment(cfg):
 
-    machine, machine_cfg = get_machine_config(cfg)
+    machine, _ = get_machine_config(cfg)
 
-    bomd_cfg = machine_cfg.get("bomd", {})
+    miniforge = get_miniforge_module(cfg)
 
-    partition = bomd_cfg.get("partition")
+    bomd_env = get_bomd_environment(cfg)
 
-    if not partition:
-        raise RuntimeError(
-            f"No BOMD partition configured for machine '{machine}'."
+    base_module = get_machine_module(cfg)
+
+    module_lines = []
+
+    # Calder requires calder/cpu before Miniforge.
+    if base_module:
+        module_lines.append(
+            f"module load {base_module}"
         )
 
-    qos = bomd_cfg.get("qos")
+    # Aire:
+    #   module load miniforge
+    #
+    # Calder:
+    #   module load miniforge3/26.1.1-3
+    module_lines.append(
+        f"module load {miniforge}"
+    )
 
-    return machine, partition, qos
+    modules = "\n".join(
+        module_lines
+    )
 
+    return f"""
+# ============================================================
+# PYTHON / CONDA ENVIRONMENT
+# ============================================================
+
+{modules}
+
+echo "=============================================="
+echo "LOADED MODULES"
+echo "=============================================="
+
+module list 2>&1 || true
+
+echo "=============================================="
+
+if ! command -v conda >/dev/null 2>&1; then
+
+    echo "ERROR: conda command is not available."
+
+    echo "Machine:"
+    echo "{machine}"
+
+    echo "Miniforge module:"
+    echo "{miniforge}"
+
+    exit 1
+
+fi
+
+
+# ------------------------------------------------------------
+# Initialise Conda
+# ------------------------------------------------------------
+
+CONDA_BASE="$(conda info --base)"
+
+echo "Conda base:"
+echo "$CONDA_BASE"
+
+source "$CONDA_BASE/etc/profile.d/conda.sh"
+
+
+# ------------------------------------------------------------
+# Activate BOMD environment
+# ------------------------------------------------------------
+
+conda activate {bomd_env}
+
+
+echo "=============================================="
+echo "PYTHON ENVIRONMENT"
+echo "=============================================="
+
+echo "Machine:"
+echo "{machine}"
+
+echo "Conda environment:"
+echo "$CONDA_DEFAULT_ENV"
+
+echo "Python:"
+which python
+
+python --version
+
+echo "NumPy:"
+python -c "import numpy; print(numpy.__version__)"
+
+echo "=============================================="
+
+
+# ------------------------------------------------------------
+# Verify environment
+# ------------------------------------------------------------
+
+if [ "$CONDA_DEFAULT_ENV" != "{bomd_env}" ]; then
+
+    echo "ERROR: Wrong conda environment."
+
+    echo "Expected:"
+    echo "{bomd_env}"
+
+    echo "Actual:"
+    echo "$CONDA_DEFAULT_ENV"
+
+    exit 1
+
+fi
+
+
+python -c "import numpy" || {{
+    echo "ERROR: NumPy is not available in environment:"
+    echo "{bomd_env}"
+    exit 1
+}}
+
+"""
+
+
+# ============================================================
+# SLURM
+# ============================================================
 
 def slurm_directives(cfg):
-    """
-    Generate machine-specific Slurm directives.
-    """
 
-    machine, partition, qos = get_bomd_slurm_settings(cfg)
+    partition = get_bomd_partition(cfg)
+
+    qos = get_bomd_qos(cfg)
 
     lines = [
         f"#SBATCH --partition={partition}"
@@ -92,31 +206,29 @@ def slurm_directives(cfg):
 
 
 # ============================================================
-# Q-CHEM CONFIGURATION
+# Q-CHEM
 # ============================================================
 
 def get_qchem_config(cfg):
-    """
-    Read the Q-Chem configuration from configs/machines.json.
-
-    Aire:
-        qchem_module
-
-    Calder:
-        qchem
-    """
 
     machine, machine_cfg = get_machine_config(cfg)
 
-    bomd_cfg = machine_cfg.get("bomd", {})
+    bomd_cfg = machine_cfg.get(
+        "bomd",
+        {}
+    )
+
+    # --------------------------------------------------------
+    # Aire
+    # --------------------------------------------------------
 
     if machine == "aire":
 
-        qchem_module = bomd_cfg.get(
+        module_name = bomd_cfg.get(
             "qchem_module"
         )
 
-        if not qchem_module:
+        if not module_name:
             raise RuntimeError(
                 "No qchem_module configured for Aire."
             )
@@ -124,8 +236,12 @@ def get_qchem_config(cfg):
         return {
             "machine": machine,
             "mode": "module",
-            "module": qchem_module
+            "module": module_name
         }
+
+    # --------------------------------------------------------
+    # Calder
+    # --------------------------------------------------------
 
     if machine == "calder":
 
@@ -154,19 +270,19 @@ def get_qchem_config(cfg):
             os.path.expanduser(qchem_root)
         )
 
-        qchem_path = Path(qchem_root)
+        path = Path(qchem_root)
 
-        if not qchem_path.exists():
+        if not path.exists():
             raise RuntimeError(
                 "Configured Calder Q-Chem installation "
                 "does not exist:\n"
-                f"  {qchem_path}"
+                f"  {path}"
             )
 
         return {
             "machine": machine,
             "mode": "direct",
-            "root": qchem_path
+            "root": path
         }
 
     raise RuntimeError(
@@ -178,17 +294,12 @@ def qchem_environment(
     cfg,
     qchem_scratch
 ):
-    """
-    Generate the Q-Chem environment for a Slurm job.
-
-    Aire:
-        load Q-Chem module.
-
-    Calder:
-        use the local Q-Chem installation directly.
-    """
 
     qchem = get_qchem_config(cfg)
+
+    # --------------------------------------------------------
+    # Aire
+    # --------------------------------------------------------
 
     if qchem["mode"] == "module":
 
@@ -198,13 +309,17 @@ def qchem_environment(
 # ============================================================
 
 module unload qchem 2>/dev/null || true
+
 module load {qchem["module"]}
 
 export LM_LICENSE_FILE=27000@uol-lnx-lic01.leeds.ac.uk
 
 export QC="$QCHEM_HOME"
+
 export QCAUX="$QC/qcaux"
+
 export QCPROG="$QC/exe/qcprog.exe"
+
 export QCPROG_S="$QC/exe/qcprog.exe_s"
 
 export PATH="$QC/bin:$QC/exe:$PATH"
@@ -213,23 +328,49 @@ export QCSCRATCH="{qchem_scratch}"
 
 mkdir -p "$QCSCRATCH"
 
-echo "Q-Chem module : {qchem["module"]}"
-echo "Q-Chem root   : $QC"
-echo "Q-Chem exe    : $QCPROG"
-echo "Q-Chem scratch: $QCSCRATCH"
+echo "=============================================="
+echo "Q-CHEM"
+echo "=============================================="
+
+echo "Q-Chem module:"
+echo "{qchem["module"]}"
+
+echo "Q-Chem root:"
+echo "$QC"
+
+echo "Q-Chem executable:"
+echo "$QCPROG"
+
+echo "Q-Chem scratch:"
+echo "$QCSCRATCH"
+
+echo "=============================================="
+
 
 if [ ! -x "$QCPROG" ]; then
+
     echo "ERROR: Q-Chem executable not found:"
-    echo "  $QCPROG"
+    echo "$QCPROG"
+
     exit 1
+
 fi
 
+
 if [ ! -d "$QCAUX" ]; then
+
     echo "ERROR: Q-Chem qcaux directory not found:"
-    echo "  $QCAUX"
+    echo "$QCAUX"
+
     exit 1
+
 fi
+
 """
+
+    # --------------------------------------------------------
+    # Calder
+    # --------------------------------------------------------
 
     if qchem["mode"] == "direct":
 
@@ -243,8 +384,11 @@ fi
 export QCHEM_HOME="{root}"
 
 export QC="$QCHEM_HOME"
+
 export QCAUX="$QC/qcaux"
+
 export QCPROG="$QC/exe/qcprog.exe"
+
 export QCPROG_S="$QC/exe/qcprog.exe_s"
 
 export PATH="$QC/bin:$QC/exe:$PATH"
@@ -255,25 +399,45 @@ export QCSCRATCH="{qchem_scratch}"
 
 mkdir -p "$QCSCRATCH"
 
-echo "Q-Chem root   : $QC"
-echo "Q-Chem exe    : $QCPROG"
-echo "Q-Chem scratch: $QCSCRATCH"
+echo "=============================================="
+echo "Q-CHEM"
+echo "=============================================="
+
+echo "Q-Chem root:"
+echo "$QC"
+
+echo "Q-Chem executable:"
+echo "$QCPROG"
+
+echo "Q-Chem scratch:"
+echo "$QCSCRATCH"
+
+echo "=============================================="
+
 
 if [ ! -x "$QCPROG" ]; then
+
     echo "ERROR: Q-Chem executable not found:"
-    echo "  $QCPROG"
+    echo "$QCPROG"
+
     exit 1
+
 fi
 
+
 if [ ! -d "$QCAUX" ]; then
+
     echo "ERROR: Q-Chem qcaux directory not found:"
-    echo "  $QCAUX"
+    echo "$QCAUX"
+
     exit 1
+
 fi
+
 """
 
     raise RuntimeError(
-        "Unknown Q-Chem configuration mode."
+        "Unknown Q-Chem configuration."
     )
 
 
@@ -288,41 +452,49 @@ def create_runtime_files(cfg, stage):
         exist_ok=True
     )
 
-    (stage / "setup").mkdir(
-        exist_ok=True
-    )
+    for directory in [
+        "setup",
+        "repetitions",
+        "logs",
+        "datasets",
+        "model_work"
+    ]:
 
-    (stage / "repetitions").mkdir(
-        exist_ok=True
-    )
-
-    (stage / "logs").mkdir(
-        exist_ok=True
-    )
-
-    (stage / "datasets").mkdir(
-        exist_ok=True
-    )
-
-    (stage / "model_work").mkdir(
-        exist_ok=True
-    )
+        (
+            stage / directory
+        ).mkdir(
+            exist_ok=True
+        )
 
     runtime = {
+
         "model": None,
 
         "HPC": {
-            "account": cfg["HPC"]["account"],
-            "Runfolder": cfg["HPC"]["Runfolder"],
-            "cores": cfg["HPC"]["cores"],
-            "memory": cfg["HPC"]["memory"]
+
+            "account":
+                cfg["HPC"]["account"],
+
+            "Runfolder":
+                cfg["HPC"]["Runfolder"],
+
+            "cores":
+                cfg["HPC"]["cores"],
+
+            "memory":
+                cfg["HPC"]["memory"]
+
         },
 
-        "Molecule_data": cfg["Molecule_data"],
+        "Molecule_data":
+            cfg["Molecule_data"],
 
-        "Elec_structure": cfg["Elec_structure"],
+        "Elec_structure":
+            cfg["Elec_structure"],
 
-        "Propagation": cfg["Propagation"]
+        "Propagation":
+            cfg["Propagation"]
+
     }
 
     setup_cfg = dict(runtime)
@@ -335,14 +507,18 @@ def create_runtime_files(cfg, stage):
         "enabled": 0
     }
 
-    (stage / "validation.json").write_text(
+    (
+        stage / "validation.json"
+    ).write_text(
         json.dumps(
             setup_cfg,
             indent=4
         )
     )
 
-    (stage / "inputs.json").write_text(
+    (
+        stage / "inputs.json"
+    ).write_text(
         json.dumps(
             runtime,
             indent=4
@@ -356,7 +532,9 @@ def create_runtime_files(cfg, stage):
 
 def copy_geometry(cfg, stage):
 
-    molecule = cfg["Molecule_data"]["Molecule"]
+    molecule = cfg[
+        "Molecule_data"
+    ]["Molecule"]
 
     source = (
         ROOT
@@ -374,7 +552,9 @@ def copy_geometry(cfg, stage):
 
     shutil.copy2(
         source,
-        stage / "setup" / "initial_guess.txt"
+        stage
+        / "setup"
+        / "initial_guess.txt"
     )
 
 
@@ -384,40 +564,53 @@ def copy_geometry(cfg, stage):
 
 def submit_setup(cfg, stage):
 
-    setup_script = (
-        stage / "setup_bootstrap.sh"
-    )
-
     h = cfg["HPC"]
 
-    partition_directives = (
+    setup_script = (
+        stage
+        / "setup_bootstrap.sh"
+    )
+
+    partition = (
         slurm_directives(cfg)
     )
 
-    qchem_scratch = (
-        stage / "setup" / "tmp"
+    environment = (
+        conda_environment(cfg)
     )
 
-    qchem_env = qchem_environment(
+    qchem = qchem_environment(
         cfg,
-        qchem_scratch
+        stage / "setup" / "tmp"
     )
 
     setup_script.write_text(
         f"""#!/bin/bash
 
 #SBATCH --account={h["account"]}
-{partition_directives}
+
+{partition}
+
 #SBATCH --job-name=BootstrapSetup
+
 #SBATCH --time=02:00:00
+
 #SBATCH --cpus-per-task={h["cores"]}
+
 #SBATCH --mem={h["memory"]}G
+
 #SBATCH --output={stage}/logs/setup_%j.out
+
 #SBATCH --error={stage}/logs/setup_%j.err
 
 set -euo pipefail
 
-{qchem_env}
+
+{environment}
+
+
+{qchem}
+
 
 echo "=============================================="
 echo "BOOTSTRAP SETUP"
@@ -426,22 +619,31 @@ echo "=============================================="
 echo "Hostname:"
 hostname
 
-echo "Machine:"
-echo "{get_machine_config(cfg)[0]}"
+echo "Working directory:"
+pwd
 
 echo "Python:"
-{sys.executable} --version
+which python
+
+python --version
+
+echo "NumPy:"
+python -c "import numpy; print(numpy.__version__)"
 
 echo "=============================================="
 
+
 cd "{stage}/setup"
 
-exec "{sys.executable}" "{ROOT}/bomd/code/setup.py"
+
+exec python "{ROOT}/bomd/code/setup.py"
 
 """
     )
 
-    setup_script.chmod(0o755)
+    setup_script.chmod(
+        0o755
+    )
 
     job = subprocess.check_output(
         [
@@ -467,42 +669,56 @@ def submit_bomd_array(
 
     h = cfg["HPC"]
 
-    repeats = cfg["HPC"]["repeats"]
+    repeats = h["repeats"]
 
     array_script = (
-        stage / "bootstrap_array.sh"
+        stage
+        / "bootstrap_array.sh"
     )
 
-    partition_directives = (
+    partition = (
         slurm_directives(cfg)
     )
 
-    qchem_scratch = (
-        f"{stage}/repetitions/"
-        f"rep-$SLURM_ARRAY_TASK_ID/tmp"
+    environment = (
+        conda_environment(cfg)
     )
 
-    qchem_env = qchem_environment(
+    qchem = qchem_environment(
         cfg,
-        qchem_scratch
+        f"{stage}/repetitions/"
+        "rep-$SLURM_ARRAY_TASK_ID/tmp"
     )
 
     array_script.write_text(
         f"""#!/bin/bash
 
 #SBATCH --account={h["account"]}
-{partition_directives}
+
+{partition}
+
 #SBATCH --job-name=BootstrapBOMD
+
 #SBATCH --time={h["bomd_time"]}
+
 #SBATCH --cpus-per-task={h["cores"]}
+
 #SBATCH --mem={h["memory"]}G
+
 #SBATCH --array=1-{repeats}
+
 #SBATCH --output={stage}/logs/bomd_%A_%a.out
+
 #SBATCH --error={stage}/logs/bomd_%A_%a.err
 
 set -euo pipefail
 
-{qchem_env}
+
+{environment}
+
+
+{qchem}
+
 
 echo "=============================================="
 echo "BOOTSTRAP BOMD"
@@ -514,29 +730,41 @@ echo "$SLURM_ARRAY_TASK_ID"
 echo "Hostname:"
 hostname
 
-echo "Machine:"
-{get_machine_config(cfg)[0]}
+echo "Working directory:"
+pwd
 
 echo "Python:"
-{sys.executable} --version
+which python
+
+python --version
+
+echo "NumPy:"
+python -c "import numpy; print(numpy.__version__)"
 
 echo "=============================================="
 
+
 cd "{stage}/repetitions/rep-$SLURM_ARRAY_TASK_ID"
 
-exec "{sys.executable}" "{ROOT}/bomd/code/main.py"
+
+exec python "{ROOT}/bomd/code/main.py"
 
 """
     )
 
-    array_script.chmod(0o755)
+    array_script.chmod(
+        0o755
+    )
 
     job = subprocess.check_output(
         [
             "sbatch",
             "--parsable",
+
             f"--dependency=afterok:{setup_job}",
+
             str(array_script)
+
         ],
         text=True
     ).strip().split(";")[0]
@@ -569,9 +797,17 @@ def main():
 
     stage = scratch_root(cfg)
 
-    print("==============================================")
-    print("BOOTSTRAP WORKFLOW")
-    print("==============================================")
+    print(
+        "=============================================="
+    )
+
+    print(
+        "BOOTSTRAP WORKFLOW"
+    )
+
+    print(
+        "=============================================="
+    )
 
     print(
         f"Machine       : {machine}"
@@ -601,26 +837,57 @@ def main():
         f"{machine_cfg['bomd']['partition']}"
     )
 
-    if machine_cfg["bomd"].get("qos"):
+    if machine_cfg["bomd"].get(
+        "qos"
+    ):
+
         print(
             f"BOMD QOS      : "
             f"{machine_cfg['bomd']['qos']}"
         )
 
-    qchem_cfg = get_qchem_config(cfg)
+    qchem_cfg = (
+        get_qchem_config(cfg)
+    )
 
     if qchem_cfg["mode"] == "direct":
+
         print(
             f"Q-Chem       : "
             f"{qchem_cfg['root']}"
         )
+
     else:
+
         print(
             f"Q-Chem module: "
             f"{qchem_cfg['module']}"
         )
 
-    print("==============================================")
+    print(
+        f"BOMD env      : "
+        f"{get_bomd_environment(cfg)}"
+    )
+
+    print(
+        f"Miniforge     : "
+        f"{get_miniforge_module(cfg)}"
+    )
+
+    base_module = (
+        get_machine_module(cfg)
+    )
+
+    if base_module:
+
+        print(
+            f"Base module   : "
+            f"{base_module}"
+        )
+
+    print(
+        "=============================================="
+    )
 
     create_runtime_files(
         cfg,
@@ -638,7 +905,8 @@ def main():
     )
 
     print(
-        f"Bootstrap setup job: {setup_job}"
+        f"Bootstrap setup job: "
+        f"{setup_job}"
     )
 
     bomd_job = submit_bomd_array(
@@ -646,6 +914,14 @@ def main():
         stage,
         setup_job
     )
+
+    print(
+        "BOMD trajectories submitted."
+    )
+
+    # --------------------------------------------------------
+    # Controller
+    # --------------------------------------------------------
 
     controller_script = (
         ROOT
@@ -696,16 +972,12 @@ def main():
 
             "--repo-root",
             str(ROOT)
+
         ],
+
         text=True
     ).strip()
 
-    print("")
-    print(
-        "BOMD trajectories submitted."
-    )
-
-    print("")
     print(
         f"Automatic bootstrap controller: "
         f"{controller_job}"
@@ -736,9 +1008,6 @@ def main():
     )
 
 
-# ============================================================
-# ENTRY POINT
-# ============================================================
-
 if __name__ == "__main__":
+
     main()
