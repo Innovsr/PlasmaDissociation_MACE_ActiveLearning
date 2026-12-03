@@ -321,6 +321,13 @@ def write_restart_array(
 
 set -euo pipefail
 
+if [ -z "${SLURM_ARRAY_TASK_ID:-}" ]; then
+    echo "ERROR: This restart script must run as a Slurm array job."
+    echo "SLURM_ARRAY_TASK_ID is not defined."
+    echo "This indicates an invalid restart-array submission."
+    exit 1
+fi
+
 module unload qchem 2>/dev/null || true
 module load qchem/6.0.2
 
@@ -720,9 +727,81 @@ def main():
         "TIMEOUT trajectories requiring restart:"
     )
 
+    #print(
+    #    timeout_reps
+    #)
+
+    #restart_script = write_restart_array(
+    #    cfg,
+    #    stage,
+    #    timeout_reps
+    #)
+
+    #restart_job = submit(
+    #    [
+    #        "sbatch",
+    #        "--parsable",
+    #        str(restart_script)
+    #    ]
+    #)
+
+
     print(
         timeout_reps
     )
+
+    # --------------------------------------------------------
+    # IMPORTANT SAFETY CHECK
+    #
+    # Never submit a restart script when there are no
+    # TIMEOUT trajectories. An empty --array specification
+    # causes Slurm to submit a normal job instead of an
+    # array job. The restart script then fails because
+    # SLURM_ARRAY_TASK_ID is undefined.
+    # --------------------------------------------------------
+
+    if not timeout_reps:
+
+        print("")
+        print(
+            "NO INCOMPLETE TIMEOUT TRAJECTORIES FOUND."
+        )
+
+        print(
+            "No restart array will be submitted."
+        )
+
+        print(
+            "The controller is stopping to avoid "
+            "an invalid empty Slurm array."
+        )
+
+        print("")
+        print(
+            "Incomplete trajectories:"
+        )
+
+        print(
+            incomplete
+        )
+
+        print("")
+        print(
+            "Slurm states:"
+        )
+
+        for rep in incomplete:
+
+            print(
+                f"  rep-{rep}: "
+                f"{states.get(rep, 'UNKNOWN')}"
+            )
+
+        return 2
+
+    # --------------------------------------------------------
+    # Submit restart array ONLY when timeout_reps is non-empty.
+    # --------------------------------------------------------
 
     restart_script = write_restart_array(
         cfg,
@@ -736,6 +815,13 @@ def main():
             "--parsable",
             str(restart_script)
         ]
+    )
+
+    print("")
+
+    print(
+        "Restart array submitted:",
+        restart_job
     )
 
     print("")
