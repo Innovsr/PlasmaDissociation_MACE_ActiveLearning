@@ -1,0 +1,26 @@
+{
+    "source": {
+        "repetitions_dir": "/mnt/scratch/$USER/HFC236ea_model_2000/00_bootstrap/repetitions"
+    },
+
+    "analysis": {
+        "output_dir": "/mnt/scratch/$USER/HFC236ea_model_2000/05_existing_data_analysis",
+        "target_timestep": 180000
+    },
+
+    "bond_analysis": {
+        "bond_types": [
+            "C-C",
+            "C-H",
+            "C-F"
+        ],
+
+        "initial_bond_radius_multiplier": 1.25,
+
+        "break_distance_angstrom": {
+            "C-C": 2.20,
+            "C-H": 1.70,
+            "C-F": 2.20
+        }
+    }
+}

@@ -826,10 +826,10 @@ def main():
 
     print("")
 
-    print(
-        "Restart array submitted:",
-        restart_job
-    )
+    #print(
+    #    "Restart array submitted:",
+    #    restart_job
+    #)
 
     # --------------------------------------------------------
     # Submit another controller after restart.
