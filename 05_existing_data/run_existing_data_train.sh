@@ -7,7 +7,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-CONFIG="${1:-$SCRIPT_DIR/configs/existing_data_training.json}"
+#CONFIG="${1:-$SCRIPT_DIR/configs/existing_data_training.json}"
+
+if [[ "${1:-}" == "--worker" ]]; then
+    CONFIG="${CONFIG_PATH:?CONFIG_PATH is required for worker}"
+else
+    CONFIG="${1:-$ROOT/configs/existing_data_training.json}"
+fi
 
 
 # ============================================================

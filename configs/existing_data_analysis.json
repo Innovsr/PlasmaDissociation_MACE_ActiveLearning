@@ -18,9 +18,9 @@
         "initial_bond_radius_multiplier": 1.25,
 
         "break_distance_angstrom": {
-            "C-C": 2.20,
-            "C-H": 1.70,
-            "C-F": 2.20
+            "C-C": 13.00,
+            "C-H": 13.00,
+            "C-F": 13.00
         }
     }
 }

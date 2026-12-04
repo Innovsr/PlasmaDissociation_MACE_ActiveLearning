@@ -1,25 +1,31 @@
 {
     "HPC": {
-        "machine": "calder",
+        "machine": "aire",
         "account": "chmdsh_project",
-        "partition": "calder-gpu-hopper",
-        "qos": "funded_qos",
-        "gres": "gpu:nvidia_h200:1",
+        "partition": "gpu",
+        "qos": "",
+        "gres": "gpu:1",
         "cpus": 16,
         "memory": 200,
         "time": "2-00:00:00",
-        "runfolder": "/scratch-calder/users/$USER/existing_data_training"
+        "runfolder": "/mnt/scratch/$USER/HFC236ea_model_2000/05_existing_data_training"
     },
-
     "source": {
-        "run_root": "/scratch-calder/users/$USER/HFC236ea_model_2000/00_bootstrap",
-        "output_root": "/scratch-calder/users/$USER/HFC236ea_model_2000/03_existing_data_training"
+	"run_root": "/mnt/scratch/$USER/HFC236ea_model_2000/00_bootstrap",
+        "output_root": "/mnt/scratch/$USER/HFC236ea_model_2000/05_existing_data_training"
     },
 
     "selected_trajectories": [
         1,
         2,
-        3
+        3,
+	5,
+	6,
+	14,
+	17,
+	25,
+	52,
+	36
     ],
 
     "frame_selection": {

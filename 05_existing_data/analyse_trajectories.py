@@ -1007,10 +1007,10 @@ def write_report(
                         f"at timestep "
                         f"{bond['first_timestep']} "
                         f"("
-                        f"{bond['distance_at_detection_angstrom']:.3f} "
+                        f"{bond['final_distance_angstrom']:.3f} "
                         f"Å at final timestep "
                         f"{bond['final_timestep']}; "
-                        f"Å; threshold "
+                        f"threshold "
                         f"{bond['threshold_angstrom']:.3f} "
                         f"Å)\n"
                     )
