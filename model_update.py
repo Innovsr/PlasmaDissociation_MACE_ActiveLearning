@@ -3,84 +3,22 @@
 """
 Active-learning model update workflow.
 
-Workflow
---------
+Selection logic:
 
-1. Take the completed Stage-1 validation.extxyz.
-
-2. Split trajectories in blocks of 10:
-
-       7 trajectories -> training pool
-       2 trajectories -> validation
-       1 trajectory   -> test
-
-3. Evaluate the source model on the training pool.
-
-4. Select high-error configurations ONLY from the training pool.
-
-5. Combine old source-model training data with selected new data.
-
-6. Train a candidate MACE model using:
-
-       training.extxyz
-       validation_set.extxyz
-
-7. Evaluate the candidate on the independent validation set.
-
-8. Evaluate the candidate on the independent test set.
-
-9. Compare source and candidate model performance.
-
-10. Create:
-
-       attempt_001/
-       |
-       +-- model/
-       |
-       +-- results/
-
-The model directory contains the complete candidate model package.
-
-The results directory contains all evaluation information.
-
-No model is automatically promoted into models/.
-
-Restart behaviour
------------------
-
-The model-update MACE training uses the preserved checkpoint
-from the source model as its starting point.
-
-First model-update run:
-
-    source model checkpoint
-            |
-            v
-    02_model_update/<attempt>/mace_work/checkpoints/
-            |
-            v
-       --restart
-            |
-            v
-      MACE --restart_latest
-
-If the model-update SLURM job times out:
-
-    existing candidate checkpoint
-            |
-            v
-    next chained SLURM job
-            |
-            v
-       --restart
-            |
-            v
-      MACE --restart_latest
-
-The existing candidate checkpoint is NOT overwritten by the
-source checkpoint on restart.
-
-Bootstrap workflow is not modified by this script.
+1. Read validation.extxyz from the path in update_model.json.
+2. Select complete trajectories for independent validation and test.
+3. Remaining trajectories form the active-learning pool.
+4. Evaluate the source model on the active-learning pool.
+5. Identify all configurations above the force-error threshold.
+6. Select new data either:
+       trajectory_serial
+       random
+7. new_data_percent controls the fraction of high-error configurations added.
+8. Combine old training data and selected new data.
+9. Restart MACE training from the source checkpoint.
+10. Evaluate source and candidate on the same validation/test trajectories.
+11. Save trajectory-wise results and Excel workbook.
+12. Candidate is NOT automatically promoted to models/.
 """
 
 from __future__ import annotations
@@ -89,37 +27,115 @@ import argparse
 import csv
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
 import sys
 import zipfile
+from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
 from ase.io import read, write
 
 
 ROOT = Path(__file__).resolve().parent
 
 
-# ----------------------------------------------------------------------
-# Utility functions
-# ----------------------------------------------------------------------
+def load_config(path: Path) -> dict:
+    return json.loads(path.read_text())
 
-def load_config(path):
-    """
-    Load JSON configuration.
-    """
 
-    return json.loads(
-        Path(path).read_text()
+def run_command(command):
+    print()
+    print("Running:")
+    print(" ".join(str(x) for x in command))
+    print()
+    subprocess.run(command, check=True)
+
+
+def expand_path(value) -> Path:
+    return Path(
+        os.path.expandvars(
+            os.path.expanduser(str(value))
+        )
     )
 
 
-def latest_model(root, requested):
-    """
-    Locate an approved source model.
-    """
+def get_rep(atoms) -> str:
+    return str(
+        atoms.info.get(
+            "rep",
+            atoms.info.get(
+                "trajectory",
+                "unknown",
+            ),
+        )
+    )
+
+
+def get_rep_number(rep) -> int:
+    try:
+        return int(str(rep).split("-")[-1])
+    except Exception:
+        return 999999999
+
+
+def get_timestep(atoms, fallback_index=0) -> float:
+
+    for key in (
+        "timestep",
+        "Timestep",
+        "step",
+        "Step",
+    ):
+
+        if key in atoms.info:
+
+            try:
+                return float(
+                    atoms.info[key]
+                )
+
+            except Exception:
+                pass
+
+    return float(fallback_index)
+
+
+def trajectory_sort_key(rep):
+
+    return (
+        get_rep_number(rep),
+        str(rep),
+    )
+
+
+def load_frames(path: Path):
+
+    frames = read(
+        str(path),
+        index=":",
+    )
+
+    if not frames:
+
+        raise SystemExit(
+            f"No configurations found in:\n{path}"
+        )
+
+    return frames
+
+
+# ============================================================
+# SOURCE MODEL
+# ============================================================
+
+def latest_model(
+    root: Path,
+    requested: str,
+) -> Path:
 
     model_dir = (
         root
@@ -130,7 +146,7 @@ def latest_model(root, requested):
     if not model_dir.exists():
 
         raise SystemExit(
-            f"Approved model not found: {requested}"
+            f"Approved model not found:\n{model_dir}"
         )
 
     model_file = (
@@ -141,91 +157,15 @@ def latest_model(root, requested):
     if not model_file.exists():
 
         raise SystemExit(
-            f"Missing model file: {model_file}"
+            f"Missing model file:\n{model_file}"
         )
 
     return model_dir
 
 
-def extract_training(zip_path, output_dir):
-    """
-    Extract the largest XYZ/EXTXYZ dataset from training_data.zip.
-    """
-
-    output_dir.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
-    with zipfile.ZipFile(zip_path) as archive:
-
-        members = [
-            name
-            for name in archive.namelist()
-            if name.endswith(".xyz")
-            or name.endswith(".extxyz")
-        ]
-
-        if not members:
-
-            raise SystemExit(
-                "Training archive contains no EXTXYZ/XYZ dataset."
-            )
-
-        member = max(
-            members,
-            key=lambda name:
-                archive.getinfo(name).file_size
-        )
-
-        archive.extract(
-            member,
-            output_dir
-        )
-
-        return (
-            output_dir
-            / member
-        )
-
-
-def registry_row(root, model_id):
-    """
-    Return the registry row for a model if the registry exists.
-    """
-
-    registry_file = (
-        root
-        / "registry"
-        / "models.csv"
-    )
-
-    if not registry_file.exists():
-
-        return {}
-
-    with registry_file.open() as f:
-
-        for row in csv.DictReader(f):
-
-            if row.get("model_id") == model_id:
-
-                return row
-
-    return {}
-
-
-def find_source_checkpoint(model_dir):
-    """
-    Find the highest-numbered MACE .pt checkpoint.
-
-    Example:
-
-        bootstrap_x_epoch-49.pt
-        bootstrap_x_epoch-50.pt
-
-    returns epoch 50.
-    """
+def find_source_checkpoint(
+    model_dir: Path,
+):
 
     checkpoint_dir = (
         model_dir
@@ -235,7 +175,7 @@ def find_source_checkpoint(model_dir):
     if not checkpoint_dir.exists():
 
         raise SystemExit(
-            f"Source model has no checkpoint directory:\n"
+            "Source model has no checkpoint directory:\n"
             f"{checkpoint_dir}"
         )
 
@@ -246,11 +186,11 @@ def find_source_checkpoint(model_dir):
     if not checkpoint_files:
 
         raise SystemExit(
-            f"No MACE checkpoint (*.pt) found in:\n"
+            "No MACE checkpoint (*.pt) found in:\n"
             f"{checkpoint_dir}"
         )
 
-    def checkpoint_epoch(path):
+    def epoch_number(path):
 
         match = re.search(
             r"epoch[-_]?(\d+)",
@@ -266,8 +206,8 @@ def find_source_checkpoint(model_dir):
 
     numbered = [
         (
-            checkpoint_epoch(path),
-            path
+            epoch_number(path),
+            path,
         )
         for path in checkpoint_files
     ]
@@ -275,7 +215,7 @@ def find_source_checkpoint(model_dir):
     numbered.sort(
         key=lambda item: (
             item[0],
-            item[1].stat().st_mtime
+            item[1].stat().st_mtime,
         )
     )
 
@@ -284,100 +224,1037 @@ def find_source_checkpoint(model_dir):
     if epoch < 0:
 
         raise SystemExit(
-            "Could not determine epoch from checkpoint filename."
+            "Could not determine epoch from source checkpoint "
+            f"filename: {checkpoint.name}"
         )
+
+    return checkpoint, epoch
+
+
+def extract_training(
+    zip_path: Path,
+    output_dir: Path,
+) -> Path:
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    with zipfile.ZipFile(
+        zip_path
+    ) as archive:
+
+        members = [
+            name
+            for name in archive.namelist()
+            if (
+                name.endswith(".xyz")
+                or
+                name.endswith(".extxyz")
+            )
+        ]
+
+        if not members:
+
+            raise SystemExit(
+                "Training archive contains no XYZ/EXTXYZ dataset."
+            )
+
+        member = max(
+            members,
+            key=lambda name:
+                archive.getinfo(name).file_size,
+        )
+
+        archive.extract(
+            member,
+            output_dir,
+        )
+
+        return (
+            output_dir
+            / member
+        )
+
+
+# ============================================================
+# TRAJECTORY SELECTION
+# ============================================================
+
+def split_complete_trajectories(
+    frames,
+    validation_count: int,
+    test_count: int,
+    mode: str,
+    seed=None,
+):
+
+    rep_names = sorted(
+        {
+            get_rep(frame)
+            for frame in frames
+        },
+        key=trajectory_sort_key,
+    )
+
+    if not rep_names:
+
+        raise SystemExit(
+            "No trajectory/rep information was found."
+        )
+
+    total_holdout = (
+        validation_count
+        +
+        test_count
+    )
+
+    if (
+        validation_count < 0
+        or
+        test_count < 0
+    ):
+
+        raise SystemExit(
+            "validation_trajectories and "
+            "test_trajectories must be non-negative."
+        )
+
+    if total_holdout >= len(rep_names):
+
+        raise SystemExit(
+            f"Requested {total_holdout} held-out trajectories, "
+            f"but only {len(rep_names)} trajectories are available."
+        )
+
+    if total_holdout == 0:
+
+        return (
+            [],
+            [],
+            rep_names,
+        )
+
+    if mode == "random":
+
+        if seed is None:
+
+            raise SystemExit(
+                "random_seed is required when "
+                "holdout_selection_mode='random'."
+            )
+
+        rng = random.Random(
+            seed
+        )
+
+        selected = rng.sample(
+            rep_names,
+            total_holdout,
+        )
+
+    elif mode == "systematic":
+
+        selected_positions = []
+
+        n = len(rep_names)
+
+        for i in range(
+            1,
+            total_holdout + 1,
+        ):
+
+            position = (
+                round(
+                    i
+                    * n
+                    / (
+                        total_holdout
+                        + 1
+                    )
+                )
+                - 1
+            )
+
+            position = max(
+                0,
+                min(
+                    position,
+                    n - 1,
+                ),
+            )
+
+            if (
+                position
+                not in selected_positions
+            ):
+
+                selected_positions.append(
+                    position
+                )
+
+        for position in range(n):
+
+            if (
+                len(selected_positions)
+                >= total_holdout
+            ):
+
+                break
+
+            if (
+                position
+                not in selected_positions
+            ):
+
+                selected_positions.append(
+                    position
+                )
+
+        selected_positions = sorted(
+            selected_positions[
+                :total_holdout
+            ]
+        )
+
+        selected = [
+            rep_names[position]
+            for position
+            in selected_positions
+        ]
+
+    else:
+
+        raise SystemExit(
+            "holdout_selection_mode must be "
+            "'systematic' or 'random'."
+        )
+
+    validation_reps = selected[
+        :validation_count
+    ]
+
+    test_reps = selected[
+        validation_count:
+    ]
 
     return (
-        checkpoint,
-        epoch
+        validation_reps,
+        test_reps,
+        rep_names,
     )
 
 
-def run_command(command):
-    """
-    Print and execute a subprocess command.
-    """
+def write_trajectory_list(
+    path: Path,
+    reps,
+):
 
-    print()
-    print("Running:")
-
-    print(
-        " ".join(
+    path.write_text(
+        "\n".join(
             str(x)
-            for x in command
+            for x in reps
+        )
+        +
+        (
+            "\n"
+            if reps
+            else ""
         )
     )
 
-    print()
 
-    subprocess.run(
-        command,
-        check=True
+def make_dataset_splits(
+    frames,
+    validation_reps,
+    test_reps,
+    output_dir: Path,
+):
+
+    validation_set = set(
+        validation_reps
+    )
+
+    test_set = set(
+        test_reps
+    )
+
+    training_frames = []
+    validation_frames = []
+    test_frames = []
+
+    for frame in frames:
+
+        rep = get_rep(frame)
+
+        if rep in validation_set:
+
+            validation_frames.append(
+                frame
+            )
+
+        elif rep in test_set:
+
+            test_frames.append(
+                frame
+            )
+
+        else:
+
+            training_frames.append(
+                frame
+            )
+
+    if not training_frames:
+
+        raise SystemExit(
+            "Training pool is empty."
+        )
+
+    if (
+        validation_reps
+        and
+        not validation_frames
+    ):
+
+        raise SystemExit(
+            "Validation set is empty."
+        )
+
+    if (
+        test_reps
+        and
+        not test_frames
+    ):
+
+        raise SystemExit(
+            "Test set is empty."
+        )
+
+    output_dir.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    training_path = (
+        output_dir
+        / "training_pool.extxyz"
+    )
+
+    validation_path = (
+        output_dir
+        / "validation_set.extxyz"
+    )
+
+    test_path = (
+        output_dir
+        / "test_set.extxyz"
+    )
+
+    write(
+        str(training_path),
+        training_frames,
+        format="extxyz",
+    )
+
+    write(
+        str(validation_path),
+        validation_frames,
+        format="extxyz",
+    )
+
+    write(
+        str(test_path),
+        test_frames,
+        format="extxyz",
+    )
+
+    return (
+        training_path,
+        validation_path,
+        test_path,
+        training_frames,
+        validation_frames,
+        test_frames,
     )
 
 
-# ----------------------------------------------------------------------
-# Package candidate model and results
-# ----------------------------------------------------------------------
+# ============================================================
+# VALIDATION / EVALUATION
+# ============================================================
+
+def evaluate_dataset(
+    model_path: Path,
+    dataset_path: Path,
+    output_csv: Path,
+    summary_path: Path,
+    config: dict,
+):
+
+    run_command(
+        [
+            sys.executable,
+            str(
+                ROOT
+                / "validate_model.py"
+            ),
+            "--model",
+            str(model_path),
+            "--validation",
+            str(dataset_path),
+            "--output",
+            str(output_csv),
+            "--device",
+            config["mace"]["device"],
+            "--default-dtype",
+            config["mace"]["default_dtype"],
+            "--summary",
+            str(summary_path),
+        ]
+    )
+
+    if not output_csv.exists():
+
+        raise SystemExit(
+            f"Validation output was not created:\n"
+            f"{output_csv}"
+        )
+
+    if not summary_path.exists():
+
+        raise SystemExit(
+            f"Validation summary was not created:\n"
+            f"{summary_path}"
+        )
+
+    return load_csv_rows(
+        output_csv
+    )
+
+
+def load_csv_rows(
+    path: Path,
+):
+
+    with path.open() as f:
+
+        return list(
+            csv.DictReader(f)
+        )
+
+
+def augment_result_rows(
+    rows,
+    dataset_frames,
+):
+
+    for row in rows:
+
+        index = int(
+            row["configuration"]
+        )
+
+        if (
+            index < 0
+            or
+            index >= len(dataset_frames)
+        ):
+
+            row["trajectory"] = (
+                "unknown"
+            )
+
+            row["timestep"] = str(
+                index
+            )
+
+            continue
+
+        atoms = dataset_frames[
+            index
+        ]
+
+        row["trajectory"] = get_rep(
+            atoms
+        )
+
+        row["timestep"] = str(
+            get_timestep(
+                atoms,
+                fallback_index=index,
+            )
+        )
+
+    return rows
+
+
+def write_csv(
+    path: Path,
+    rows,
+):
+
+    if not rows:
+
+        path.write_text("")
+        return
+
+    with path.open(
+        "w",
+        newline="",
+    ) as f:
+
+        writer = csv.DictWriter(
+            f,
+            fieldnames=list(
+                rows[0].keys()
+            ),
+        )
+
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def write_trajectory_summary(
+    path: Path,
+    rows,
+):
+
+    grouped = defaultdict(
+        list
+    )
+
+    for row in rows:
+
+        grouped[
+            row["trajectory"]
+        ].append(
+            row
+        )
+
+    summary = []
+
+    for rep in sorted(
+        grouped,
+        key=trajectory_sort_key,
+    ):
+
+        group = grouped[
+            rep
+        ]
+
+        force = np.asarray(
+            [
+                float(
+                    row[
+                        "force_rmse_mev_A"
+                    ]
+                )
+                for row in group
+            ],
+            dtype=float,
+        )
+
+        energy_abs = np.asarray(
+            [
+                abs(
+                    float(
+                        row[
+                            "energy_error_mev_atom"
+                        ]
+                    )
+                )
+                for row in group
+            ],
+            dtype=float,
+        )
+
+        summary.append(
+            {
+                "trajectory":
+                    rep,
+
+                "n_configurations":
+                    len(group),
+
+                "force_rmse_mev_A":
+                    float(
+                        np.sqrt(
+                            np.mean(
+                                force ** 2
+                            )
+                        )
+                    ),
+
+                "mean_force_error_mev_A":
+                    float(
+                        np.mean(
+                            force
+                        )
+                    ),
+
+                "max_force_error_mev_A":
+                    float(
+                        np.max(
+                            force
+                        )
+                    ),
+
+                "mean_abs_energy_error_mev_atom":
+                    float(
+                        np.mean(
+                            energy_abs
+                        )
+                    ),
+
+                "max_abs_energy_error_mev_atom":
+                    float(
+                        np.max(
+                            energy_abs
+                        )
+                    ),
+            }
+        )
+
+    write_csv(
+        path,
+        summary,
+    )
+
+    return summary
+
+
+def create_excel_workbook(
+    path: Path,
+    sheets: dict,
+):
+
+    try:
+
+        from openpyxl import Workbook
+
+    except ImportError:
+
+        print()
+        print(
+            "WARNING: openpyxl is not installed."
+        )
+
+        print(
+            "CSV trajectory results were written, "
+            "but the .xlsx file was not created."
+        )
+
+        return False
+
+    workbook = Workbook()
+
+    first = True
+
+    for sheet_name, rows in sheets.items():
+
+        if first:
+
+            worksheet = workbook.active
+
+            worksheet.title = (
+                sheet_name[:31]
+            )
+
+            first = False
+
+        else:
+
+            worksheet = (
+                workbook.create_sheet(
+                    sheet_name[:31]
+                )
+            )
+
+        if not rows:
+            continue
+
+        headers = list(
+            rows[0].keys()
+        )
+
+        worksheet.append(
+            headers
+        )
+
+        for row in rows:
+
+            worksheet.append(
+                [
+                    row.get(
+                        header,
+                        "",
+                    )
+                    for header in headers
+                ]
+            )
+
+        worksheet.freeze_panes = "A2"
+
+        worksheet.auto_filter.ref = (
+            worksheet.dimensions
+        )
+
+        for column_cells in (
+            worksheet.columns
+        ):
+
+            max_length = 0
+
+            for cell in column_cells:
+
+                value = (
+                    ""
+                    if cell.value is None
+                    else str(cell.value)
+                )
+
+                max_length = max(
+                    max_length,
+                    len(value),
+                )
+
+            worksheet.column_dimensions[
+                column_cells[
+                    0
+                ].column_letter
+            ].width = min(
+                max_length + 2,
+                40,
+            )
+
+    workbook.save(
+        path
+    )
+
+    return True
+
+
+# ============================================================
+# HIGH ERROR SELECTION
+# ============================================================
+
+def select_high_error_rows(
+    rows,
+    force_threshold,
+):
+
+    selected = []
+
+    for row in rows:
+
+        force_error = float(
+            row[
+                "force_rmse_mev_A"
+            ]
+        )
+
+        if (
+            force_error
+            >=
+            force_threshold
+        ):
+
+            row[
+                "force_rmse_mev_A"
+            ] = str(
+                force_error
+            )
+
+            selected.append(
+                row
+            )
+
+    return selected
+
+
+def select_new_data(
+    high_error_rows,
+    training_pool_frames,
+    new_data_percent,
+    mode,
+    seed=None,
+):
+
+    if not (
+        0
+        <=
+        new_data_percent
+        <=
+        100
+    ):
+
+        raise SystemExit(
+            "new_data_percent must be "
+            "between 0 and 100."
+        )
+
+    rows = list(
+        high_error_rows
+    )
+
+    if mode == "trajectory_serial":
+
+        rows.sort(
+            key=lambda row: (
+                get_rep_number(
+                    row.get(
+                        "trajectory",
+                        "unknown",
+                    )
+                ),
+
+                float(
+                    row.get(
+                        "timestep",
+                        row[
+                            "configuration"
+                        ],
+                    )
+                ),
+
+                int(
+                    row[
+                        "configuration"
+                    ]
+                ),
+            )
+        )
+
+    elif mode == "random":
+
+        if seed is None:
+
+            raise SystemExit(
+                "random_seed is required when "
+                "new_data_selection_mode='random'."
+            )
+
+        rng = random.Random(
+            seed
+        )
+
+        rng.shuffle(
+            rows
+        )
+
+    else:
+
+        raise SystemExit(
+            "new_data_selection_mode must be "
+            "'trajectory_serial' or 'random'."
+        )
+
+    number = round(
+        len(rows)
+        *
+        new_data_percent
+        /
+        100.0
+    )
+
+    selected_rows = rows[
+        :number
+    ]
+
+    selected_frames = []
+
+    for row in selected_rows:
+
+        index = int(
+            row[
+                "configuration"
+            ]
+        )
+
+        if (
+            0
+            <=
+            index
+            <
+            len(training_pool_frames)
+        ):
+
+            selected_frames.append(
+                training_pool_frames[
+                    index
+                ]
+            )
+
+    return (
+        selected_rows,
+        selected_frames,
+    )
+
+
+# ============================================================
+# OLD TRAINING DATA
+# ============================================================
+
+def select_old_training_data(
+    old_frames,
+    percent,
+    mode,
+    seed=None,
+):
+
+    if not (
+        0
+        <=
+        percent
+        <=
+        100
+    ):
+
+        raise SystemExit(
+            "old_data_percent must be "
+            "between 0 and 100."
+        )
+
+    number = round(
+        len(old_frames)
+        *
+        percent
+        /
+        100.0
+    )
+
+    if mode == "random":
+
+        if seed is None:
+
+            raise SystemExit(
+                "random_seed is required when "
+                "old_data_selection_mode='random'."
+            )
+
+        rng = random.Random(
+            seed
+        )
+
+        return rng.sample(
+            old_frames,
+            number,
+        )
+
+    if mode == "systematic":
+
+        return old_frames[
+            :number
+        ]
+
+    raise SystemExit(
+        "old_data_selection_mode must be "
+        "'random' or 'systematic'."
+    )
+
+
+def build_training_dataset(
+    old_frames,
+    new_frames,
+    old_percent,
+    new_percent,
+    old_mode,
+    new_mode,
+    seed,
+    output_path,
+):
+
+    selected_old = (
+        select_old_training_data(
+            old_frames,
+            old_percent,
+            old_mode,
+            (
+                seed
+                if old_mode == "random"
+                else None
+            ),
+        )
+    )
+
+    selected_new = new_frames
+
+    combined = (
+        selected_old
+        +
+        selected_new
+    )
+
+    if (
+        old_mode == "random"
+        and
+        new_mode == "random"
+    ):
+
+        rng = random.Random(
+            seed
+        )
+
+        rng.shuffle(
+            combined
+        )
+
+    write(
+        str(output_path),
+        combined,
+        format="extxyz",
+    )
+
+    return (
+        selected_old,
+        selected_new,
+        combined,
+    )
+
+
+# ============================================================
+# PACKAGE CANDIDATE
+# ============================================================
+
+def create_dataset_zip(
+    input_file: Path,
+    output_file: Path,
+    archive_name: str,
+):
+
+    if not input_file.exists():
+
+        raise SystemExit(
+            f"Cannot package missing dataset:\n"
+            f"{input_file}"
+        )
+
+    with zipfile.ZipFile(
+        output_file,
+        "w",
+        compression=zipfile.ZIP_DEFLATED,
+    ) as archive:
+
+        archive.write(
+            input_file,
+            arcname=archive_name,
+        )
+
 
 def package_candidate(
-    attempt_dir,
-    candidate_model,
-    work,
-    source_model_dir,
-    source_model,
-    source_checkpoint,
-    source_epoch,
-    training_path,
-    validation_set,
-    test_set,
-    comparison,
-    config_path,
+    attempt_dir: Path,
+    candidate_model: Path,
+    work: Path,
+    source_model: str,
+    source_checkpoint: Path,
+    source_epoch: int,
+    training_path: Path,
+    validation_set: Path,
+    test_set: Path,
+    comparison: dict,
+    config_path: Path,
 ):
-    """
-    Create the final candidate package.
-
-    Structure:
-
-        attempt_001/
-        |
-        +-- model/
-        |   |
-        |   +-- update_model.json
-        |   +-- metadata.json
-        |   +-- model.model
-        |   +-- training_data.zip
-        |   +-- validation_data.zip
-        |   +-- test_data.zip
-        |   |
-        |   +-- checkpoints/
-        |   |       +-- *.pt
-        |   |
-        |   +-- logs/
-        |
-        +-- results/
-            |
-            +-- comparison.json
-            +-- candidate_summary.json
-            +-- candidate_test_summary.json
-            +-- candidate_validation.csv
-            +-- candidate_test.csv
-            +-- source_summary.json
-            +-- source_validation.csv
-            +-- training_pool_summary.json
-            +-- training_pool_results.csv
-            +-- high_error.csv
-
-    Nothing is automatically copied into the official models/
-    directory.
-
-    The model directory is therefore the candidate package that
-    can later be manually promoted.
-    """
-
-    # ==============================================================
-    # DIRECTORIES
-    # ==============================================================
 
     model_package = (
         attempt_dir
@@ -388,20 +1265,6 @@ def package_candidate(
         attempt_dir
         / "results"
     )
-
-    logs_dir = (
-        model_package
-        / "logs"
-    )
-
-    checkpoints_dir = (
-        model_package
-        / "checkpoints"
-    )
-
-    # --------------------------------------------------------------
-    # Remove an old package if it is being regenerated.
-    # --------------------------------------------------------------
 
     if model_package.exists():
 
@@ -417,103 +1280,60 @@ def package_candidate(
 
     model_package.mkdir(
         parents=True,
-        exist_ok=False
+        exist_ok=False,
     )
 
     results_dir.mkdir(
         parents=True,
-        exist_ok=False
+        exist_ok=False,
+    )
+
+    logs_dir = (
+        model_package
+        / "logs"
     )
 
     logs_dir.mkdir(
         parents=True,
-        exist_ok=True
+        exist_ok=True,
     )
 
-    # ==============================================================
-    # 1. CANDIDATE MODEL
-    # ==============================================================
-
-    if not Path(candidate_model).exists():
-
-        raise SystemExit(
-            "Candidate model does not exist:\n"
-            f"{candidate_model}"
-        )
-
-    shutil.copy2(
-        candidate_model,
-        model_package
-        / "model.model"
-    )
-
-    # ==============================================================
-    # 2. CANDIDATE CHECKPOINTS
-    # ==============================================================
-
-    source_checkpoint_dir = (
+    checkpoints_source = (
         work
         / "checkpoints"
     )
 
-    if not source_checkpoint_dir.exists():
+    if not checkpoints_source.exists():
 
         raise SystemExit(
             "Candidate checkpoint directory does not exist:\n"
-            f"{source_checkpoint_dir}"
+            f"{checkpoints_source}"
         )
 
     checkpoint_files = list(
-        source_checkpoint_dir.glob("*.pt")
+        checkpoints_source.glob(
+            "*.pt"
+        )
     )
 
     if not checkpoint_files:
 
         raise SystemExit(
-            "No candidate .pt checkpoints found:\n"
-            f"{source_checkpoint_dir}"
+            "No candidate checkpoints found in:\n"
+            f"{checkpoints_source}"
         )
 
-    shutil.copytree(
-        source_checkpoint_dir,
-        checkpoints_dir
+    shutil.copy2(
+        candidate_model,
+        model_package
+        / "model.model",
     )
 
-    # ==============================================================
-    # 3. DATA ZIP HELPER
-    # ==============================================================
-
-    def create_dataset_zip(
-        input_file,
-        output_file,
-        archive_name,
-    ):
-
-        input_file = Path(
-            input_file
-        )
-
-        if not input_file.exists():
-
-            raise SystemExit(
-                "Cannot package dataset because it does not exist:\n"
-                f"{input_file}"
-            )
-
-        with zipfile.ZipFile(
-            output_file,
-            "w",
-            compression=zipfile.ZIP_DEFLATED,
-        ) as archive:
-
-            archive.write(
-                input_file,
-                arcname=archive_name
-            )
-
-    # ==============================================================
-    # 4. TRAINING DATA
-    # ==============================================================
+    shutil.copytree(
+        checkpoints_source,
+        model_package
+        / "checkpoints",
+    )
 
     create_dataset_zip(
         training_path,
@@ -522,20 +1342,12 @@ def package_candidate(
         "training.extxyz",
     )
 
-    # ==============================================================
-    # 5. VALIDATION DATA
-    # ==============================================================
-
     create_dataset_zip(
         validation_set,
         model_package
         / "validation_data.zip",
         "validation.extxyz",
     )
-
-    # ==============================================================
-    # 6. TEST DATA
-    # ==============================================================
 
     create_dataset_zip(
         test_set,
@@ -544,53 +1356,33 @@ def package_candidate(
         "test.extxyz",
     )
 
-    # ==============================================================
-    # 7. UPDATE_MODEL.JSON
-    #
-    # Copy the EXACT configuration used for this run.
-    # ==============================================================
-
-    config_source = Path(
-        config_path
-    )
-
-    if not config_source.exists():
-
-        raise SystemExit(
-            "Could not find update_model.json used for this run:\n"
-            f"{config_source}"
-        )
-
     shutil.copy2(
-        config_source,
+        config_path,
         model_package
-        / "update_model.json"
+        / "update_model.json",
     )
 
-    # ==============================================================
-    # 8. METADATA.JSON
-    # ==============================================================
+    promotion_ok = all(
+        [
+            comparison[
+                "validation_target_force_met"
+            ],
 
-    promotion_ok = (
-        comparison[
-            "validation_target_force_met"
-        ]
-        and
-        comparison[
-            "validation_target_energy_met"
-        ]
-        and
-        comparison[
-            "test_target_force_met"
-        ]
-        and
-        comparison[
-            "test_target_energy_met"
+            comparison[
+                "validation_target_energy_met"
+            ],
+
+            comparison[
+                "test_target_force_met"
+            ],
+
+            comparison[
+                "test_target_energy_met"
+            ],
         ]
     )
 
     metadata = {
-
         "model_id":
             "MANUAL_RENAME_REQUIRED",
 
@@ -616,7 +1408,6 @@ def package_candidate(
             promotion_ok,
 
         "files": {
-
             "model":
                 "model.model",
 
@@ -643,36 +1434,19 @@ def package_candidate(
         },
 
         "performance": {
+            key:
+                comparison[key]
 
-            "source_validation_force_rmse_mev_A":
-                comparison[
-                    "source_validation_force_rmse_mev_A"
-                ],
-
-            "source_validation_energy_rmse_mev_atom":
-                comparison[
-                    "source_validation_energy_rmse_mev_atom"
-                ],
-
-            "candidate_validation_force_rmse_mev_A":
-                comparison[
-                    "candidate_validation_force_rmse_mev_A"
-                ],
-
-            "candidate_validation_energy_rmse_mev_atom":
-                comparison[
-                    "candidate_validation_energy_rmse_mev_atom"
-                ],
-
-            "candidate_test_force_rmse_mev_A":
-                comparison[
-                    "candidate_test_force_rmse_mev_A"
-                ],
-
-            "candidate_test_energy_rmse_mev_atom":
-                comparison[
-                    "candidate_test_energy_rmse_mev_atom"
-                ],
+            for key in [
+                "source_validation_force_rmse_mev_A",
+                "source_validation_energy_rmse_mev_atom",
+                "candidate_validation_force_rmse_mev_A",
+                "candidate_validation_energy_rmse_mev_atom",
+                "source_test_force_rmse_mev_A",
+                "source_test_energy_rmse_mev_atom",
+                "candidate_test_force_rmse_mev_A",
+                "candidate_test_energy_rmse_mev_atom",
+            ]
         },
     }
 
@@ -682,129 +1456,12 @@ def package_candidate(
     ).write_text(
         json.dumps(
             metadata,
-            indent=4
+            indent=4,
         )
         + "\n"
     )
 
-    # ==============================================================
-    # 9. RESULTS
-    # ==============================================================
-
-    result_files = [
-
-        "comparison.json",
-
-        "candidate_summary.json",
-
-        "candidate_test_summary.json",
-
-        "candidate_validation.csv",
-
-        "candidate_test.csv",
-
-        "source_summary.json",
-
-        "source_validation.csv",
-
-        "training_pool_summary.json",
-
-        "training_pool_results.csv",
-
-        "high_error.csv",
-    ]
-
-    for filename in result_files:
-
-        source_file = (
-            attempt_dir
-            / filename
-        )
-
-        if source_file.exists():
-
-            shutil.copy2(
-                source_file,
-                results_dir
-                / filename
-            )
-
-    # ==============================================================
-    # 10. LOGS
-    #
-    # Copy useful logs from mace_work and attempt directory.
-    # ==============================================================
-
-    if work.exists():
-
-        for log_file in work.rglob("*"):
-
-            if not log_file.is_file():
-
-                continue
-
-            if log_file.suffix.lower() not in {
-                ".log",
-                ".out",
-                ".err",
-            }:
-
-                continue
-
-            relative_path = (
-                log_file.relative_to(work)
-            )
-
-            destination = (
-                logs_dir
-                / "mace_work"
-                / relative_path
-            )
-
-            destination.parent.mkdir(
-                parents=True,
-                exist_ok=True
-            )
-
-            shutil.copy2(
-                log_file,
-                destination
-            )
-
-    # --------------------------------------------------------------
-    # Copy attempt-level logs.
-    # --------------------------------------------------------------
-
-    for log_file in attempt_dir.iterdir():
-
-        if not log_file.is_file():
-
-            continue
-
-        if log_file.suffix.lower() not in {
-            ".log",
-            ".out",
-            ".err",
-        }:
-
-            continue
-
-        if log_file.name in result_files:
-
-            continue
-
-        shutil.copy2(
-            log_file,
-            logs_dir
-            / log_file.name
-        )
-
-    # ==============================================================
-    # 11. SAVE PACKAGE INFORMATION
-    # ==============================================================
-
     package_info = {
-
         "source_model":
             source_model,
 
@@ -857,107 +1514,86 @@ def package_candidate(
     ).write_text(
         json.dumps(
             package_info,
-            indent=4
+            indent=4,
         )
         + "\n"
     )
 
-    # ==============================================================
-    # 12. PRINT FINAL PACKAGE INFORMATION
-    # ==============================================================
+    for source_file in (
+        attempt_dir.iterdir()
+    ):
 
-    print()
-    print("=" * 70)
-    print("MODEL PACKAGE CREATED")
-    print("=" * 70)
-
-    print(
-        f"Model package : {model_package}"
-    )
-
-    print(
-        f"Results       : {results_dir}"
-    )
-
-    print(
-        f"Promotion criteria met: {promotion_ok}"
-    )
-
-    print()
-    print("MODEL PACKAGE CONTENTS")
-    print("-" * 70)
-
-    print(
-        "update_model.json"
-    )
-
-    print(
-        "metadata.json"
-    )
-
-    print(
-        "package_info.json"
-    )
-
-    print(
-        "model.model"
-    )
-
-    print(
-        "training_data.zip"
-    )
-
-    print(
-        "validation_data.zip"
-    )
-
-    print(
-        "test_data.zip"
-    )
-
-    print(
-        "checkpoints/"
-    )
-
-    print(
-        "logs/"
-    )
-
-    print()
-    print("RESULT FILES")
-    print("-" * 70)
-
-    for filename in result_files:
+        if not source_file.is_file():
+            continue
 
         if (
-            results_dir
-            / filename
-        ).exists():
+            source_file.suffix.lower()
+            not in {
+                ".csv",
+                ".json",
+                ".txt",
+            }
+        ):
 
-            print(
-                filename
+            continue
+
+        shutil.copy2(
+            source_file,
+            results_dir
+            / source_file.name,
+        )
+
+    if work.exists():
+
+        for log_file in work.rglob(
+            "*"
+        ):
+
+            if not log_file.is_file():
+                continue
+
+            if (
+                log_file.suffix.lower()
+                not in {
+                    ".log",
+                    ".out",
+                    ".err",
+                }
+            ):
+
+                continue
+
+            relative = (
+                log_file.relative_to(
+                    work
+                )
             )
 
-    print()
-    print(
-        "IMPORTANT:"
+            destination = (
+                logs_dir
+                / "mace_work"
+                / relative
+            )
+
+            destination.parent.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+            shutil.copy2(
+                log_file,
+                destination,
+            )
+
+    return (
+        model_package,
+        results_dir,
     )
 
-    print(
-        "Nothing has been copied to the official models/"
-        " directory."
-    )
 
-    print(
-        "Manual promotion is required."
-    )
-
-    return model_package
-
-
-# ----------------------------------------------------------------------
-# Main workflow
-# ----------------------------------------------------------------------
+# ============================================================
+# MAIN
+# ============================================================
 
 def main():
 
@@ -975,57 +1611,47 @@ def main():
     parser.add_argument(
         "--validation",
         default="",
-        help="Path to completed Stage-1 validation.extxyz",
+        help=(
+            "Override validation.extxyz path "
+            "from the JSON."
+        ),
     )
 
     parser.add_argument(
         "--source-model",
         default=None,
-        help="Override source model from config",
     )
 
     args = parser.parse_args()
 
-    # ------------------------------------------------------------------
-    # Load configuration
-    # ------------------------------------------------------------------
-
-    config = load_config(
+    config_path = expand_path(
         args.config
     )
 
-    root = ROOT
+    config = load_config(
+        config_path
+    )
 
-    # ------------------------------------------------------------------
-    # Source model
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
+    # SOURCE MODEL
+    # --------------------------------------------------------
 
     source = (
         args.source_model
-        or config["source_model"]
+        or
+        config["source_model"]
     )
 
     model_dir = latest_model(
-        root,
+        ROOT,
         source,
     )
 
-    metadata = registry_row(
-        root,
-        source,
-    )
-
-    # ------------------------------------------------------------------
-    # Find source checkpoint
-    #
-    # This determines the actual highest epoch checkpoint from the
-    # approved source model.
-    # ------------------------------------------------------------------
-
-    source_checkpoint, source_epoch = (
-        find_source_checkpoint(
-            model_dir
-        )
+    (
+        source_checkpoint,
+        source_epoch,
+    ) = find_source_checkpoint(
+        model_dir
     )
 
     print("=" * 70)
@@ -1046,39 +1672,81 @@ def main():
         f"{source_epoch}"
     )
 
-    # ------------------------------------------------------------------
-    # Locate Stage-1 validation dataset
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
+    # VALIDATION DATASET
+    # --------------------------------------------------------
 
     if args.validation:
 
-        validation_path = Path(
-            args.validation
+        validation_path = (
+            expand_path(
+                args.validation
+            )
         )
 
     else:
 
-        validation_path = (
-            Path("/mnt/scratch")
-            / os.environ.get(
-                "USER",
-                os.environ.get(
-                    "LOGNAME",
-                    "unknown"
+        data_selection = config.get(
+            "data_selection",
+            {},
+        )
+
+        configured_path = (
+            data_selection.get(
+                "validation_path"
+            )
+        )
+
+        if configured_path:
+
+            validation_path = (
+                expand_path(
+                    configured_path
                 )
             )
-            / config["HPC"]["Runfolder"]
-            / "01_validation"
-            / "validation"
-            / "validation.extxyz"
-        )
+
+        else:
+
+            runfolder = config[
+                "HPC"
+            ][
+                "Runfolder"
+            ]
+
+            scratch_root = Path(
+                os.environ.get(
+                    "MODEL_UPDATE_SCRATCH",
+                    "/mnt/scratch",
+                )
+            )
+
+            validation_path = (
+                scratch_root
+                /
+                os.environ.get(
+                    "USER",
+                    os.environ.get(
+                        "LOGNAME",
+                        "unknown",
+                    ),
+                )
+                /
+                runfolder
+                /
+                "01_validation"
+                /
+                "validation"
+                /
+                "validation.extxyz"
+            )
 
     if not validation_path.exists():
 
         raise SystemExit(
             f"Validation dataset not found:\n"
             f"{validation_path}\n\n"
-            f"Complete Stage 1 first."
+            "Set data_selection.validation_path "
+            "in update_model.json or use --validation."
         )
 
     print(
@@ -1086,46 +1754,55 @@ def main():
         f"{validation_path}"
     )
 
-    # ------------------------------------------------------------------
-    # Attempt directory
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
+    # ATTEMPT DIRECTORY
+    # --------------------------------------------------------
 
-    scratch_root = (
-        Path("/mnt/scratch")
-        / os.environ.get(
-            "USER",
-            os.environ.get(
-                "LOGNAME",
-                "unknown"
-            )
+    runfolder = config[
+        "HPC"
+    ][
+        "Runfolder"
+    ]
+
+    scratch_root = Path(
+        os.environ.get(
+            "MODEL_UPDATE_SCRATCH",
+            "/mnt/scratch",
         )
-        / config["HPC"]["Runfolder"]
+    )
+
+    attempt_id = config.get(
+        "attempt_id",
+        "attempt_001",
     )
 
     attempt_dir = (
         scratch_root
-        / "02_model_update"
-        / config.get(
-            "attempt_id",
-            "attempt_001"
+        /
+        os.environ.get(
+            "USER",
+            os.environ.get(
+                "LOGNAME",
+                "unknown",
+            ),
         )
+        /
+        runfolder
+        /
+        "02_model_update"
+        /
+        attempt_id
     )
 
     attempt_dir.mkdir(
         parents=True,
-        exist_ok=True
+        exist_ok=True,
     )
 
     status_file = (
         attempt_dir
         / "STATUS"
     )
-
-    # ------------------------------------------------------------------
-    # Only stop automatically for a genuinely completed attempt.
-    #
-    # Do NOT stop merely because model/ or results/ exists.
-    # ------------------------------------------------------------------
 
     if status_file.exists():
 
@@ -1136,30 +1813,21 @@ def main():
         )
 
         if status in {
-            "CANDIDATE_READY_FOR_USER_APPROVAL",
             "READY_FOR_MANUAL_REVIEW",
-            "NO_HIGH_ERROR_CONFIGURATIONS",
             "MODEL_OK_USE_EXISTING",
+            "NO_HIGH_ERROR_CONFIGURATIONS",
         }:
 
             print(
-                f"Attempt already terminal: {status}"
+                f"Attempt already terminal: "
+                f"{status}"
             )
 
             return 0
 
-    # ------------------------------------------------------------------
-    # Save source information
-    # ------------------------------------------------------------------
-
-    (
-        attempt_dir
-        / "source_model.txt"
-    ).write_text(
-        f"{source}\n"
-        f"source_checkpoint={source_checkpoint.name}\n"
-        f"source_epoch={source_epoch}\n"
-    )
+    # --------------------------------------------------------
+    # SAVE COMPLETE VALIDATION INPUT
+    # --------------------------------------------------------
 
     full_validation_copy = (
         attempt_dir
@@ -1173,103 +1841,142 @@ def main():
             full_validation_copy,
         )
 
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
     # STEP 1
-    #
-    # Split validation trajectories:
-    #
-    # Every 10:
-    #
-    #     7 training
-    #     2 validation
-    #     1 test
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
 
     print()
     print("=" * 70)
-    print("STEP 1: SPLIT VALIDATION TRAJECTORIES")
+    print(
+        "STEP 1: SELECT COMPLETE "
+        "VALIDATION/TEST TRAJECTORIES"
+    )
     print("=" * 70)
 
-    split_dir = (
-        attempt_dir
-        / "split"
+    all_frames = load_frames(
+        full_validation_copy
     )
 
-    split_script = (
-        root
-        / "split_validation_trajectories.py"
+    data_selection = config.get(
+        "data_selection",
+        {},
     )
 
-    if not split_script.exists():
+    holdout_mode = data_selection.get(
+        "holdout_selection_mode",
+        "systematic",
+    )
 
-        raise SystemExit(
-            f"Missing split script:\n"
-            f"{split_script}"
+    validation_count = int(
+        data_selection.get(
+            "validation_trajectories",
+            2,
+        )
+    )
+
+    test_count = int(
+        data_selection.get(
+            "test_trajectories",
+            1,
+        )
+    )
+
+    selection_seed = (
+        data_selection.get(
+            "random_seed"
+        )
+    )
+
+    (
+        validation_reps,
+        test_reps,
+        all_reps,
+    ) = split_complete_trajectories(
+        frames=all_frames,
+        validation_count=validation_count,
+        test_count=test_count,
+        mode=holdout_mode,
+        seed=selection_seed,
+    )
+
+    print()
+    print(
+        f"All trajectories: "
+        f"{len(all_reps)}"
+    )
+
+    print(
+        f"Holdout mode: "
+        f"{holdout_mode}"
+    )
+
+    print()
+    print(
+        "VALIDATION TRAJECTORIES:"
+    )
+
+    for rep in validation_reps:
+
+        print(
+            f"  {rep}"
         )
 
-    run_command(
-        [
-            sys.executable,
-
-            str(
-                split_script
-            ),
-
-            "--input",
-
-            str(
-                full_validation_copy
-            ),
-
-            "--output-dir",
-
-            str(
-                split_dir
-            ),
-        ]
+    print()
+    print(
+        "TEST TRAJECTORIES:"
     )
 
-    training_pool = (
-        split_dir
-        / "training_pool.extxyz"
-    )
+    for rep in test_reps:
 
-    validation_set = (
-        split_dir
-        / "validation_set.extxyz"
-    )
+        print(
+            f"  {rep}"
+        )
 
-    test_set = (
-        split_dir
-        / "test_set.extxyz"
-    )
-
-    # ------------------------------------------------------------------
-    # Verify split files
-    # ------------------------------------------------------------------
-
-    for path in [
+    (
         training_pool,
         validation_set,
         test_set,
-    ]:
+        training_pool_frames,
+        validation_frames,
+        test_frames,
+    ) = make_dataset_splits(
+        frames=all_frames,
+        validation_reps=validation_reps,
+        test_reps=test_reps,
+        output_dir=(
+            attempt_dir
+            / "split"
+        ),
+    )
 
-        if not path.exists():
+    write_trajectory_list(
+        attempt_dir
+        / "all_trajectories.txt",
+        all_reps,
+    )
 
-            raise SystemExit(
-                f"Expected split file was not created:\n"
-                f"{path}"
-            )
+    write_trajectory_list(
+        attempt_dir
+        / "heldout_validation_trajectories.txt",
+        validation_reps,
+    )
 
-    # ------------------------------------------------------------------
+    write_trajectory_list(
+        attempt_dir
+        / "heldout_test_trajectories.txt",
+        test_reps,
+    )
+
+    # --------------------------------------------------------
     # STEP 2
-    #
-    # Evaluate source model on TRAINING POOL.
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
 
     print()
     print("=" * 70)
-    print("STEP 2: SOURCE MODEL ON TRAINING POOL")
+    print(
+        "STEP 2: SOURCE MODEL ON "
+        "ACTIVE-LEARNING POOL"
+    )
     print("=" * 70)
 
     training_pool_results = (
@@ -1277,60 +1984,54 @@ def main():
         / "training_pool_results.csv"
     )
 
-    run_command(
-        [
-            sys.executable,
-
-            str(
-                root
-                / "validate_model.py"
-            ),
-
-            "--model",
-
-            str(
-                model_dir
-                / "model.model"
-            ),
-
-            "--validation",
-
-            str(
-                training_pool
-            ),
-
-            "--output",
-
-            str(
-                training_pool_results
-            ),
-
-            "--device",
-
-            config["mace"]["device"],
-
-            "--default-dtype",
-
-            config["mace"]["default_dtype"],
-
-            "--summary",
-
-            str(
-                attempt_dir
-                / "training_pool_summary.json"
-            ),
-        ]
+    training_pool_summary = (
+        attempt_dir
+        / "training_pool_summary.json"
     )
 
-    # ------------------------------------------------------------------
+    pool_rows = evaluate_dataset(
+        model_path=(
+            model_dir
+            / "model.model"
+        ),
+        dataset_path=training_pool,
+        output_csv=training_pool_results,
+        summary_path=training_pool_summary,
+        config=config,
+    )
+
+    pool_rows = augment_result_rows(
+        pool_rows,
+        training_pool_frames,
+    )
+
+    write_csv(
+        training_pool_results,
+        pool_rows,
+    )
+
+    pool_trajectory_summary = (
+        attempt_dir
+        / "training_pool_trajectory_summary.csv"
+    )
+
+    pool_trajectory_rows = (
+        write_trajectory_summary(
+            pool_trajectory_summary,
+            pool_rows,
+        )
+    )
+
+    # --------------------------------------------------------
     # STEP 3
-    #
-    # Evaluate source model on independent validation set.
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
 
     print()
     print("=" * 70)
-    print("STEP 3: SOURCE MODEL ON VALIDATION SET")
+    print(
+        "STEP 3: SOURCE MODEL ON "
+        "HELD-OUT VALIDATION"
+    )
     print("=" * 70)
 
     source_validation_results = (
@@ -1338,276 +2039,256 @@ def main():
         / "source_validation.csv"
     )
 
-    run_command(
-        [
-            sys.executable,
+    source_validation_summary = (
+        attempt_dir
+        / "source_summary.json"
+    )
 
-            str(
-                root
-                / "validate_model.py"
-            ),
+    source_validation_rows = evaluate_dataset(
+        model_path=(
+            model_dir
+            / "model.model"
+        ),
+        dataset_path=validation_set,
+        output_csv=source_validation_results,
+        summary_path=source_validation_summary,
+        config=config,
+    )
 
-            "--model",
+    source_validation_rows = (
+        augment_result_rows(
+            source_validation_rows,
+            validation_frames,
+        )
+    )
 
-            str(
-                model_dir
-                / "model.model"
-            ),
+    write_csv(
+        source_validation_results,
+        source_validation_rows,
+    )
 
-            "--validation",
+    source_validation_trajectory_summary = (
+        attempt_dir
+        / "source_validation_trajectory_summary.csv"
+    )
 
-            str(
-                validation_set
-            ),
-
-            "--output",
-
-            str(
-                source_validation_results
-            ),
-
-            "--device",
-
-            config["mace"]["device"],
-
-            "--default-dtype",
-
-            config["mace"]["default_dtype"],
-
-            "--summary",
-
-            str(
-                attempt_dir
-                / "source_summary.json"
-            ),
-        ]
+    source_validation_trajectory_rows = (
+        write_trajectory_summary(
+            source_validation_trajectory_summary,
+            source_validation_rows,
+        )
     )
 
     source_summary = json.loads(
-        (
-            attempt_dir
-            / "source_summary.json"
-        ).read_text()
+        source_validation_summary.read_text()
     )
 
-    source_force = float(
+    source_validation_force = float(
         source_summary[
             "force_rmse_mev_A"
         ]
     )
 
-    source_energy = float(
+    source_validation_energy = float(
         source_summary[
             "energy_rmse_mev_atom"
         ]
     )
 
     print()
-    print("SOURCE MODEL VALIDATION")
+    print(
+        "SOURCE MODEL — VALIDATION"
+    )
 
     print(
         f"Force RMSE  : "
-        f"{source_force:.6f} meV/A"
+        f"{source_validation_force:.6f} meV/A"
     )
 
     print(
         f"Energy RMSE : "
-        f"{source_energy:.6f} meV/atom"
+        f"{source_validation_energy:.6f} meV/atom"
     )
 
-    # ------------------------------------------------------------------
-    # If source model already satisfies validation targets,
-    # no model update is required.
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
+    # STEP 4
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print(
+        "STEP 4: SOURCE MODEL ON "
+        "HELD-OUT TEST"
+    )
+    print("=" * 70)
+
+    source_test_results = (
+        attempt_dir
+        / "source_test.csv"
+    )
+
+    source_test_summary = (
+        attempt_dir
+        / "source_test_summary.json"
+    )
+
+    source_test_rows = evaluate_dataset(
+        model_path=(
+            model_dir
+            / "model.model"
+        ),
+        dataset_path=test_set,
+        output_csv=source_test_results,
+        summary_path=source_test_summary,
+        config=config,
+    )
+
+    source_test_rows = (
+        augment_result_rows(
+            source_test_rows,
+            test_frames,
+        )
+    )
+
+    write_csv(
+        source_test_results,
+        source_test_rows,
+    )
+
+    source_test_trajectory_summary = (
+        attempt_dir
+        / "source_test_trajectory_summary.csv"
+    )
+
+    source_test_trajectory_rows = (
+        write_trajectory_summary(
+            source_test_trajectory_summary,
+            source_test_rows,
+        )
+    )
+
+    source_test_summary_data = json.loads(
+        source_test_summary.read_text()
+    )
+
+    source_test_force = float(
+        source_test_summary_data[
+            "force_rmse_mev_A"
+        ]
+    )
+
+    source_test_energy = float(
+        source_test_summary_data[
+            "energy_rmse_mev_atom"
+        ]
+    )
+
+    # --------------------------------------------------------
+    # TARGETS
+    # --------------------------------------------------------
+
+    target_force = float(
+        config[
+            "validation"
+        ][
+            "force_rmse_target_mev_A"
+        ]
+    )
+
+    target_energy = float(
+        config[
+            "validation"
+        ][
+            "energy_rmse_target_mev_atom"
+        ]
+    )
+
+    # --------------------------------------------------------
+    # OPTIONAL EARLY EXIT
+    # --------------------------------------------------------
 
     if (
-        source_force
-        <= config["validation"]
-        ["force_rmse_target_mev_A"]
+        source_validation_force
+        <=
+        target_force
         and
-        source_energy
-        <= config["validation"]
-        ["energy_rmse_target_mev_atom"]
+        source_validation_energy
+        <=
+        target_energy
     ):
 
-        (
-            attempt_dir
-            / "STATUS"
-        ).write_text(
-            "MODEL_OK_USE_EXISTING\n"
+        status = (
+            "MODEL_OK_USE_EXISTING"
+        )
+
+        status_file.write_text(
+            status
+            +
+            "\n"
         )
 
         print()
         print(
-            "Source model meets both validation targets."
+            "Source model already meets "
+            "the validation targets."
         )
 
         print(
-            "No model update required."
+            "No model update is required."
         )
 
         return 0
-    # ------------------------------------------------------------------
-    # STEP 4
-    #
-    # Select high-error configurations ONLY from training pool.
-    #
-    # IMPORTANT:
-    # There is NO maximum number of configurations here.
-    # Every configuration whose force error exceeds the threshold
-    # is retained as candidate new data.
-    # ------------------------------------------------------------------
-    
+
+    # --------------------------------------------------------
+    # STEP 5
+    # --------------------------------------------------------
+
     print()
     print("=" * 70)
-    print("STEP 4: SELECT HIGH-ERROR TRAINING CONFIGURATIONS")
+    print(
+        "STEP 5: IDENTIFY HIGH-ERROR "
+        "CONFIGURATIONS"
+    )
     print("=" * 70)
-    
+
+    threshold = float(
+        config[
+            "validation"
+        ][
+            "high_error_force_threshold_mev_A"
+        ]
+    )
+
+    high_error_rows = (
+        select_high_error_rows(
+            pool_rows,
+            threshold,
+        )
+    )
+
     high_error_csv = (
         attempt_dir
         / "high_error.csv"
     )
-    
-    run_command(
-        [
-            sys.executable,
-    
-            str(
-                root
-                / "select_high_error.py"
-            ),
-    
-            "--results",
-    
-            str(
-                training_pool_results
-            ),
-    
-            "--output",
-    
-            str(
-                high_error_csv
-            ),
-    
-            "--force-threshold",
-    
-            str(
-                config["validation"]
-                ["high_error_force_threshold_mev_A"]
-            ),
-        ]
-    )
 
-#    # ------------------------------------------------------------------
-#    # STEP 4
-#    #
-#    # Select high-error configurations ONLY from training pool.
-#    # ------------------------------------------------------------------
-#
-#    print()
-#    print("=" * 70)
-#    print(
-#        "STEP 4: SELECT HIGH-ERROR "
-#        "TRAINING CONFIGURATIONS"
-#    )
-#    print("=" * 70)
-#
-#    high_error_csv = (
-#        attempt_dir
-#        / "high_error.csv"
-#    )
-#
-#    run_command(
-#        [
-#            sys.executable,
-#
-#            str(
-#                root
-#                / "select_high_error.py"
-#            ),
-#
-#            "--results",
-#
-#            str(
-#                training_pool_results
-#            ),
-#
-#            "--output",
-#
-#            str(
-#                high_error_csv
-#            ),
-#
-#            "--max-configurations",
-#
-#            str(
-#                config["validation"]
-#                ["max_new_configurations"]
-#            ),
-#
-#            "--force-threshold",
-#
-#            str(
-#                config["validation"]
-#                ["high_error_force_threshold_mev_A"]
-#            ),
-#        ]
-#    )
-
-    # ------------------------------------------------------------------
-    # Extract selected configurations from TRAINING POOL.
-    # ------------------------------------------------------------------
-
-    training_pool_frames = read(
-        str(training_pool),
-        index=":"
-    )
-
-    with high_error_csv.open() as f:
-
-        high_error_rows = list(
-            csv.DictReader(f)
-        )
-
-    indices = [
-        int(
-            row["configuration"]
-        )
-        for row in high_error_rows
-    ]
-
-    new_frames = [
-        training_pool_frames[i]
-        for i in indices
-        if 0 <= i < len(training_pool_frames)
-    ]
-
-    new_problematic = (
-        attempt_dir
-        / "new_problematic.extxyz"
-    )
-
-    write(
-        str(new_problematic),
-        new_frames,
-        format="extxyz",
+    write_csv(
+        high_error_csv,
+        high_error_rows,
     )
 
     print(
-        f"Selected high-error configurations: "
-        f"{len(new_frames)}"
+        f"Force-error threshold: "
+        f"{threshold:.6f} meV/A"
     )
 
-    # ------------------------------------------------------------------
-    # No useful new data
-    # ------------------------------------------------------------------
+    print(
+        f"High-error configurations found: "
+        f"{len(high_error_rows)}"
+    )
 
-    if not new_frames:
+    if not high_error_rows:
 
-        (
-            attempt_dir
-            / "STATUS"
-        ).write_text(
+        status_file.write_text(
             "NO_HIGH_ERROR_CONFIGURATIONS\n"
         )
 
@@ -1617,15 +2298,122 @@ def main():
 
         return 0
 
-    # ------------------------------------------------------------------
-    # STEP 5
-    #
-    # Extract old training data from source model.
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
+    # STEP 6
+    # --------------------------------------------------------
 
     print()
     print("=" * 70)
-    print("STEP 5: PREPARE OLD TRAINING DATA")
+    print(
+        "STEP 6: SELECT NEW "
+        "PROBLEMATIC TRAINING DATA"
+    )
+    print("=" * 70)
+
+    training_update = config.get(
+        "training_update",
+        {},
+    )
+
+    new_percent = float(
+        training_update.get(
+            "new_data_percent",
+            100.0,
+        )
+    )
+
+    new_mode = training_update.get(
+        "new_data_selection_mode",
+        "trajectory_serial",
+    )
+
+    random_seed = (
+        training_update.get(
+            "random_seed",
+            data_selection.get(
+                "random_seed"
+            ),
+        )
+    )
+
+    (
+        selected_problematic_rows,
+        new_problematic_frames,
+    ) = select_new_data(
+        high_error_rows=high_error_rows,
+        training_pool_frames=training_pool_frames,
+        new_data_percent=new_percent,
+        mode=new_mode,
+        seed=(
+            random_seed
+            if new_mode == "random"
+            else None
+        ),
+    )
+
+    selected_problematic_csv = (
+        attempt_dir
+        / "selected_problematic.csv"
+    )
+
+    write_csv(
+        selected_problematic_csv,
+        selected_problematic_rows,
+    )
+
+    new_problematic = (
+        attempt_dir
+        / "new_problematic.extxyz"
+    )
+
+    write(
+        str(new_problematic),
+        new_problematic_frames,
+        format="extxyz",
+    )
+
+    print(
+        f"Selection mode: "
+        f"{new_mode}"
+    )
+
+    print(
+        f"High-error available: "
+        f"{len(high_error_rows)}"
+    )
+
+    print(
+        f"New data percentage: "
+        f"{new_percent:.2f}%"
+    )
+
+    print(
+        f"New configurations selected: "
+        f"{len(new_problematic_frames)}"
+    )
+
+    if not new_problematic_frames:
+
+        status_file.write_text(
+            "NO_HIGH_ERROR_CONFIGURATIONS\n"
+        )
+
+        print(
+            "No configurations were selected."
+        )
+
+        return 0
+
+    # --------------------------------------------------------
+    # STEP 7
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print(
+        "STEP 7: PREPARE OLD "
+        "TRAINING DATA"
+    )
     print("=" * 70)
 
     old_training_zip = (
@@ -1636,8 +2424,9 @@ def main():
     if not old_training_zip.exists():
 
         raise SystemExit(
-            f"Approved model {source} has no "
-            f"training_data.zip"
+            "Approved model has no "
+            "training_data.zip:\n"
+            f"{old_training_zip}"
         )
 
     old_training_dir = (
@@ -1645,261 +2434,144 @@ def main():
         / "old_training"
     )
 
-    old_training_extxyz = extract_training(
-        old_training_zip,
-        old_training_dir,
+    old_training_extxyz = (
+        extract_training(
+            old_training_zip,
+            old_training_dir,
+        )
     )
 
-    # ------------------------------------------------------------------
-    # STEP 6
-    #
-    # Build updated training set.
-    #
-    # IMPORTANT:
-    #
-    # There is NO total_configurations parameter.
-    #
-    # old_data_percent controls the percentage of the OLD training
-    # dataset that is selected.
-    #
-    # new_data_percent controls the percentage of the NEW
-    # high-error dataset that is selected.
-    #
-    # Examples:
-    #
-    # old_data_percent = 80
-    # new_data_percent = 100
-    #
-    # means:
-    #
-    #     80% of old training data
-    #     100% of available high-error new data
-    #
-    # The final number of configurations is therefore determined
-    # automatically by the sizes of the two datasets.
-    # ------------------------------------------------------------------
-    
+    old_training_frames = (
+        load_frames(
+            old_training_extxyz
+        )
+    )
+
+    # --------------------------------------------------------
+    # STEP 8
+    # --------------------------------------------------------
+
     print()
     print("=" * 70)
-    print("STEP 6: BUILD UPDATED TRAINING DATASET")
+    print(
+        "STEP 8: BUILD UPDATED "
+        "TRAINING DATASET"
+    )
     print("=" * 70)
-    
+
     training_path = (
         attempt_dir
         / "training.extxyz"
     )
-    
+
     old_percent = float(
-        config["training_update"]
-        ["old_data_percent"]
-    )
-    
-    new_percent = float(
-        config["training_update"]
-        ["new_data_percent"]
-    )
-    
-    # --------------------------------------------------------------
-    # Validate percentages
-    # --------------------------------------------------------------
-    
-    if not 0.0 <= old_percent <= 100.0:
-        raise SystemExit(
-            "ERROR: old_data_percent must be between 0 and 100."
+        training_update.get(
+            "old_data_percent",
+            100.0,
         )
-    
-    if not 0.0 <= new_percent <= 100.0:
-        raise SystemExit(
-            "ERROR: new_data_percent must be between 0 and 100."
-        )
-    
-    print()
-    print(
-        f"Old training data percentage : "
-        f"{old_percent:.2f}%"
-    )
-    
-    print(
-        f"New training data percentage : "
-        f"{new_percent:.2f}%"
-    )
-    
-    print()
-    
-    run_command(
-        [
-            sys.executable,
-    
-            str(
-                root
-                / "build_training_set.py"
-            ),
-    
-            "--old",
-    
-            str(
-                old_training_extxyz
-            ),
-    
-            "--new",
-    
-            str(
-                new_problematic
-            ),
-    
-            "--output",
-    
-            str(
-                training_path
-            ),
-    
-            "--old-percent",
-    
-            str(
-                old_percent
-            ),
-    
-            "--new-percent",
-    
-            str(
-                new_percent
-            ),
-    
-            "--seed",
-    
-            str(
-                config["mace"]
-                ["seed"]
-            ),
-        ]
-    )
-    
-    print()
-    
-    print(
-        f"Final training dataset: "
-        f"{training_path}"
     )
 
-#    # ------------------------------------------------------------------
-#    # STEP 6
-#    #
-#    # Build updated training set.
-#    # ------------------------------------------------------------------
-#
-#    print()
-#    print("=" * 70)
-#    print("STEP 6: BUILD UPDATED TRAINING DATASET")
-#    print("=" * 70)
-#
-#    total_configurations = (
-#        config["training_update"]
-#        .get(
-#            "total_configurations"
-#        )
-#    )
-#
-#    if total_configurations is None:
-#
-#        total_configurations = len(
-#            read(
-#                str(
-#                    old_training_extxyz
-#                ),
-#                index=":"
-#            )
-#        )
-#
-#    training_path = (
-#        attempt_dir
-#        / "training.extxyz"
-#    )
-#
-#    run_command(
-#        [
-#            sys.executable,
-#
-#            str(
-#                root
-#                / "build_training_set.py"
-#            ),
-#
-#            "--old",
-#
-#            str(
-#                old_training_extxyz
-#            ),
-#
-#            "--new",
-#
-#            str(
-#                new_problematic
-#            ),
-#
-#            "--output",
-#
-#            str(
-#                training_path
-#            ),
-#
-#            "--old-percent",
-#
-#            str(
-#                config["training_update"]
-#                ["old_data_percent"]
-#            ),
-#
-#            "--new-percent",
-#
-#            str(
-#                config["training_update"]
-#                ["new_data_percent"]
-#            ),
-#
-#            "--total",
-#
-#            str(
-#                total_configurations
-#            ),
-#
-#            "--seed",
-#
-#            str(
-#                config["mace"]
-#                ["seed"]
-#            ),
-#        ]
-#    )
+    old_mode = training_update.get(
+        "old_data_selection_mode",
+        "random",
+    )
 
-    # ------------------------------------------------------------------
-    # STEP 7
-    #
-    # Prepare MACE work directory.
-    #
-    # IMPORTANT:
-    #
-    # The candidate model starts from the existing source-model
-    # checkpoint, NOT from a newly initialised model.
-    #
-    # Source:
-    #
-    #     models/<source>/checkpoints/*.pt
-    #
-    # copied to:
-    #
-    #     02_model_update/<attempt>/mace_work/checkpoints/
-    #
-    # train_mace.py receives --restart.
-    #
-    # train_mace.py then adds --restart_latest to MACE.
-    #
-    # If this script is restarted after timeout, the existing
-    # candidate checkpoints are preserved.
-    # ------------------------------------------------------------------
+    (
+        selected_old_frames,
+        selected_new_frames,
+        combined_frames,
+    ) = build_training_dataset(
+        old_frames=old_training_frames,
+        new_frames=new_problematic_frames,
+        old_percent=old_percent,
+        new_percent=new_percent,
+        old_mode=old_mode,
+        new_mode=new_mode,
+        seed=random_seed,
+        output_path=training_path,
+    )
+
+    print(
+        f"Old data available: "
+        f"{len(old_training_frames)}"
+    )
+
+    print(
+        f"Old data selected: "
+        f"{len(selected_old_frames)}"
+    )
+
+    print(
+        f"Old data mode: "
+        f"{old_mode}"
+    )
+
+    print(
+        f"New data selected: "
+        f"{len(selected_new_frames)}"
+    )
+
+    print(
+        f"New data mode: "
+        f"{new_mode}"
+    )
+
+    print(
+        f"Final training configurations: "
+        f"{len(combined_frames)}"
+    )
+
+    selection_report = {
+        "old_data_percent":
+            old_percent,
+
+        "old_data_selection_mode":
+            old_mode,
+
+        "new_data_percent":
+            new_percent,
+
+        "new_data_selection_mode":
+            new_mode,
+
+        "old_configurations_available":
+            len(old_training_frames),
+
+        "old_configurations_selected":
+            len(selected_old_frames),
+
+        "high_error_configurations_available":
+            len(high_error_rows),
+
+        "new_configurations_selected":
+            len(selected_new_frames),
+
+        "final_training_configurations":
+            len(combined_frames),
+    }
+
+    (
+        attempt_dir
+        / "training_selection_summary.json"
+    ).write_text(
+        json.dumps(
+            selection_report,
+            indent=4,
+        )
+        +
+        "\n"
+    )
+
+    # --------------------------------------------------------
+    # STEP 9
+    # --------------------------------------------------------
 
     print()
     print("=" * 70)
-    print("STEP 7: PREPARE MACE TRAINING")
+    print(
+        "STEP 9: TRAIN "
+        "CANDIDATE MACE MODEL"
+    )
     print("=" * 70)
 
     work = (
@@ -1909,10 +2581,10 @@ def main():
 
     work.mkdir(
         parents=True,
-        exist_ok=True
+        exist_ok=True,
     )
 
-    source_checkpoints = (
+    source_checkpoint_dir = (
         model_dir
         / "checkpoints"
     )
@@ -1922,256 +2594,96 @@ def main():
         / "checkpoints"
     )
 
-    # ------------------------------------------------------------------
-    # Source checkpoints must exist.
-    # ------------------------------------------------------------------
-
-    if not source_checkpoints.exists():
-
-        raise SystemExit(
-            f"Source model {source} has no preserved "
-            f"MACE checkpoints.\n\n"
-            f"Expected:\n"
-            f"{source_checkpoints}\n\n"
-            f"The active-learning workflow requires "
-            f"the previous optimised epoch."
-        )
-
-    source_pt_files = list(
-        source_checkpoints.glob("*.pt")
-    )
-
-    if not source_pt_files:
-
-        raise SystemExit(
-            f"No .pt checkpoint files found in:\n"
-            f"{source_checkpoints}"
-        )
-
-    # ------------------------------------------------------------------
-    # First model-update run:
-    #
-    # Copy source checkpoint directory.
-    # ------------------------------------------------------------------
-
     if not candidate_checkpoints.exists():
 
-        print(
-            "No candidate checkpoint directory exists."
-        )
-
-        print(
-            "Copying source-model checkpoints:"
-        )
-
-        print(
-            f"  {source_checkpoints}"
-        )
-
-        print(
-            "to:"
-        )
-
-        print(
-            f"  {candidate_checkpoints}"
-        )
-
         shutil.copytree(
-            source_checkpoints,
-            candidate_checkpoints
+            source_checkpoint_dir,
+            candidate_checkpoints,
         )
 
-        print()
         print(
-            "Source checkpoint copied successfully."
+            "Copied source checkpoints "
+            "to candidate work directory."
         )
-
-    # ------------------------------------------------------------------
-    # Restart/continuation:
-    #
-    # Candidate checkpoint directory already exists.
-    #
-    # DO NOT overwrite it with source checkpoint again.
-    # ------------------------------------------------------------------
 
     else:
 
-        existing_candidate_checkpoints = list(
-            candidate_checkpoints.glob("*.pt")
+        existing = list(
+            candidate_checkpoints.glob(
+                "*.pt"
+            )
         )
 
-        if not existing_candidate_checkpoints:
+        if not existing:
 
             raise SystemExit(
-                "Candidate checkpoint directory exists "
-                "but contains no .pt checkpoint:\n"
+                "Candidate checkpoint directory "
+                "exists but contains no .pt files:\n"
                 f"{candidate_checkpoints}"
             )
 
         print(
-            "Candidate checkpoint directory already exists."
+            "Existing candidate checkpoints preserved."
         )
-
-        print(
-            "Existing candidate checkpoints will be preserved."
-        )
-
-        print(
-            f"Checkpoint files: "
-            f"{len(existing_candidate_checkpoints)}"
-        )
-
-    # ------------------------------------------------------------------
-    # Display checkpoint information.
-    # ------------------------------------------------------------------
-
-    candidate_checkpoint_files = sorted(
-        candidate_checkpoints.glob("*.pt"),
-        key=lambda path:
-            path.stat().st_mtime
-    )
-
-    print()
-    print(
-        "MACE CHECKPOINT STATE"
-    )
-    print(
-        "-" * 70
-    )
-
-    for checkpoint in candidate_checkpoint_files:
-
-        print(
-            checkpoint.name
-        )
-
-    latest_checkpoint = (
-        candidate_checkpoint_files[-1]
-    )
-
-    print()
-    print(
-        f"Latest checkpoint: "
-        f"{latest_checkpoint.name}"
-    )
-
-    print(
-        f"Checkpoint directory: "
-        f"{candidate_checkpoints}"
-    )
-
-    print()
-
-    # ------------------------------------------------------------------
-    # STEP 8
-    #
-    # Train candidate.
-    # ------------------------------------------------------------------
-
-    print()
-    print("=" * 70)
-    print("STEP 8: TRAIN CANDIDATE MACE MODEL")
-    print("=" * 70)
 
     candidate = (
-        f"{source}"
-        f"_candidate_"
-        f"{attempt_dir.name}"
-    )
-
-    print(
-        f"Candidate name : "
-        f"{candidate}"
-    )
-
-    print(
-        f"Training data  : "
-        f"{training_path}"
-    )
-
-    print(
-        f"Validation data: "
-        f"{validation_set}"
-    )
-
-    print(
-        f"Work directory : "
-        f"{work}"
-    )
-
-    print(
-        "Restart mode   : YES"
-    )
-
-    print(
-        f"Checkpoint     : "
-        f"{latest_checkpoint.name}"
+        f"{source}_candidate_{attempt_id}"
     )
 
     run_command(
         [
             sys.executable,
-
             str(
-                root
+                ROOT
                 / "train_mace.py"
             ),
-
             "--train",
-
-            str(
-                training_path
-            ),
-
+            str(training_path),
             "--valid",
-
-            str(
-                validation_set
-            ),
-
+            str(validation_set),
             "--name",
-
             candidate,
-
             "--work-dir",
-
-            str(
-                work
-            ),
-
+            str(work),
             "--device",
-
-            config["mace"]["device"],
-
+            config[
+                "mace"
+            ][
+                "device"
+            ],
             "--restart",
         ]
     )
 
-    # ------------------------------------------------------------------
-    # STEP 9
-    #
-    # Locate compiled candidate model.
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
+    # STEP 10
+    # --------------------------------------------------------
 
     print()
     print("=" * 70)
-    print("STEP 9: LOCATE CANDIDATE MODEL")
+    print(
+        "STEP 10: LOCATE "
+        "CANDIDATE MODEL"
+    )
     print("=" * 70)
 
     candidates = list(
-        work.rglob("*.model")
+        work.rglob(
+            "*.model"
+        )
     )
 
     if not candidates:
 
         raise SystemExit(
-            "No candidate .model file found after MACE training."
+            "No candidate .model file found "
+            "after MACE training."
         )
 
     candidate_model_source = max(
         candidates,
         key=lambda path:
-            path.stat().st_mtime
+            path.stat().st_mtime,
     )
 
     candidate_model = (
@@ -2189,15 +2701,16 @@ def main():
         f"{candidate_model}"
     )
 
-    # ------------------------------------------------------------------
-    # STEP 10
-    #
-    # Evaluate candidate on independent validation set.
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
+    # STEP 11
+    # --------------------------------------------------------
 
     print()
     print("=" * 70)
-    print("STEP 10: CANDIDATE VALIDATION")
+    print(
+        "STEP 11: CANDIDATE ON "
+        "SAME VALIDATION TRAJECTORIES"
+    )
     print("=" * 70)
 
     candidate_validation_results = (
@@ -2205,61 +2718,76 @@ def main():
         / "candidate_validation.csv"
     )
 
-    run_command(
-        [
-            sys.executable,
+    candidate_validation_summary = (
+        attempt_dir
+        / "candidate_summary.json"
+    )
 
-            str(
-                root
-                / "validate_model.py"
-            ),
-
-            "--model",
-
-            str(
-                candidate_model
-            ),
-
-            "--validation",
-
-            str(
-                validation_set
-            ),
-
-            "--output",
-
-            str(
+    candidate_validation_rows = (
+        evaluate_dataset(
+            model_path=candidate_model,
+            dataset_path=validation_set,
+            output_csv=(
                 candidate_validation_results
             ),
-
-            "--device",
-
-            config["mace"]["device"],
-
-            "--default-dtype",
-
-            config["mace"]["default_dtype"],
-
-            "--summary",
-
-            str(
-                attempt_dir
-                / "candidate_summary.json"
+            summary_path=(
+                candidate_validation_summary
             ),
+            config=config,
+        )
+    )
+
+    candidate_validation_rows = (
+        augment_result_rows(
+            candidate_validation_rows,
+            validation_frames,
+        )
+    )
+
+    write_csv(
+        candidate_validation_results,
+        candidate_validation_rows,
+    )
+
+    candidate_validation_trajectory_summary = (
+        attempt_dir
+        /
+        "candidate_validation_trajectory_summary.csv"
+    )
+
+    candidate_validation_trajectory_rows = (
+        write_trajectory_summary(
+            candidate_validation_trajectory_summary,
+            candidate_validation_rows,
+        )
+    )
+
+    candidate_summary = json.loads(
+        candidate_validation_summary.read_text()
+    )
+
+    candidate_validation_force = float(
+        candidate_summary[
+            "force_rmse_mev_A"
         ]
     )
 
-    # ------------------------------------------------------------------
-    # STEP 11
-    #
-    # FINAL TEST
-    #
-    # This is the first time the candidate model sees the test set.
-    # ------------------------------------------------------------------
+    candidate_validation_energy = float(
+        candidate_summary[
+            "energy_rmse_mev_atom"
+        ]
+    )
+
+    # --------------------------------------------------------
+    # STEP 12
+    # --------------------------------------------------------
 
     print()
     print("=" * 70)
-    print("STEP 11: FINAL INDEPENDENT TEST")
+    print(
+        "STEP 12: CANDIDATE ON "
+        "SAME TEST TRAJECTORIES"
+    )
     print("=" * 70)
 
     candidate_test_results = (
@@ -2267,92 +2795,128 @@ def main():
         / "candidate_test.csv"
     )
 
-    run_command(
-        [
-            sys.executable,
-
-            str(
-                root
-                / "validate_model.py"
-            ),
-
-            "--model",
-
-            str(
-                candidate_model
-            ),
-
-            "--validation",
-
-            str(
-                test_set
-            ),
-
-            "--output",
-
-            str(
-                candidate_test_results
-            ),
-
-            "--device",
-
-            config["mace"]["device"],
-
-            "--default-dtype",
-
-            config["mace"]["default_dtype"],
-
-            "--summary",
-
-            str(
-                attempt_dir
-                / "candidate_test_summary.json"
-            ),
-        ]
+    candidate_test_summary = (
+        attempt_dir
+        / "candidate_test_summary.json"
     )
 
-    # ------------------------------------------------------------------
-    # STEP 12
-    #
-    # Compare source and candidate.
-    # ------------------------------------------------------------------
-
-    candidate_summary = json.loads(
-        (
-            attempt_dir
-            / "candidate_summary.json"
-        ).read_text()
+    candidate_test_rows = (
+        evaluate_dataset(
+            model_path=candidate_model,
+            dataset_path=test_set,
+            output_csv=candidate_test_results,
+            summary_path=candidate_test_summary,
+            config=config,
+        )
     )
 
-    candidate_test_summary = json.loads(
-        (
-            attempt_dir
-            / "candidate_test_summary.json"
-        ).read_text()
+    candidate_test_rows = (
+        augment_result_rows(
+            candidate_test_rows,
+            test_frames,
+        )
     )
 
-    candidate_force = float(
-        candidate_summary[
+    write_csv(
+        candidate_test_results,
+        candidate_test_rows,
+    )
+
+    candidate_test_trajectory_summary = (
+        attempt_dir
+        /
+        "candidate_test_trajectory_summary.csv"
+    )
+
+    candidate_test_trajectory_rows = (
+        write_trajectory_summary(
+            candidate_test_trajectory_summary,
+            candidate_test_rows,
+        )
+    )
+
+    candidate_test_summary_data = json.loads(
+        candidate_test_summary.read_text()
+    )
+
+    candidate_test_force = float(
+        candidate_test_summary_data[
             "force_rmse_mev_A"
         ]
     )
 
-    candidate_energy = float(
-        candidate_summary[
+    candidate_test_energy = float(
+        candidate_test_summary_data[
             "energy_rmse_mev_atom"
         ]
     )
 
-    test_force = float(
-        candidate_test_summary[
-            "force_rmse_mev_A"
-        ]
+    # --------------------------------------------------------
+    # STEP 13
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print(
+        "STEP 13: BEFORE/AFTER "
+        "COMPARISON"
+    )
+    print("=" * 70)
+
+    validation_force_improvement = (
+        (
+            source_validation_force
+            -
+            candidate_validation_force
+        )
+        /
+        source_validation_force
+        *
+        100.0
+        if source_validation_force
+        else 0.0
     )
 
-    test_energy = float(
-        candidate_test_summary[
-            "energy_rmse_mev_atom"
-        ]
+    validation_energy_improvement = (
+        (
+            source_validation_energy
+            -
+            candidate_validation_energy
+        )
+        /
+        source_validation_energy
+        *
+        100.0
+        if source_validation_energy
+        else 0.0
+    )
+
+    test_force_improvement = (
+        (
+            source_test_force
+            -
+            candidate_test_force
+        )
+        /
+        source_test_force
+        *
+        100.0
+        if source_test_force
+        else 0.0
+    )
+
+    test_energy_improvement = (
+        (
+            source_test_energy
+            -
+            candidate_test_energy
+        )
+        /
+        source_test_energy
+        *
+        100.0
+        if source_test_energy
+        else 0.0
     )
 
     comparison = {
@@ -2369,106 +2933,79 @@ def main():
         "candidate":
             candidate,
 
-        # ----------------------------------------------------------
-        # Source model on independent validation set
-        # ----------------------------------------------------------
+        "holdout_selection_mode":
+            holdout_mode,
+
+        "validation_trajectories":
+            validation_reps,
+
+        "test_trajectories":
+            test_reps,
 
         "source_validation_force_rmse_mev_A":
-            source_force,
+            source_validation_force,
 
         "source_validation_energy_rmse_mev_atom":
-            source_energy,
-
-        # ----------------------------------------------------------
-        # Candidate on independent validation set
-        # ----------------------------------------------------------
+            source_validation_energy,
 
         "candidate_validation_force_rmse_mev_A":
-            candidate_force,
+            candidate_validation_force,
 
         "candidate_validation_energy_rmse_mev_atom":
-            candidate_energy,
+            candidate_validation_energy,
 
-        # ----------------------------------------------------------
-        # Candidate on untouched test set
-        # ----------------------------------------------------------
+        "source_test_force_rmse_mev_A":
+            source_test_force,
+
+        "source_test_energy_rmse_mev_atom":
+            source_test_energy,
 
         "candidate_test_force_rmse_mev_A":
-            test_force,
+            candidate_test_force,
 
         "candidate_test_energy_rmse_mev_atom":
-            test_energy,
-
-        # ----------------------------------------------------------
-        # Validation improvement
-        # ----------------------------------------------------------
+            candidate_test_energy,
 
         "validation_force_improvement_percent":
-            (
-                (
-                    source_force
-                    - candidate_force
-                )
-                / source_force
-                * 100
-                if source_force
-                else 0.0
-            ),
+            validation_force_improvement,
 
         "validation_energy_improvement_percent":
-            (
-                (
-                    source_energy
-                    - candidate_energy
-                )
-                / source_energy
-                * 100
-                if source_energy
-                else 0.0
-            ),
+            validation_energy_improvement,
 
-        # ----------------------------------------------------------
-        # Validation targets
-        # ----------------------------------------------------------
+        "test_force_improvement_percent":
+            test_force_improvement,
+
+        "test_energy_improvement_percent":
+            test_energy_improvement,
 
         "validation_target_force_met":
             (
-                candidate_force
-                <= config["validation"]
-                ["force_rmse_target_mev_A"]
+                candidate_validation_force
+                <=
+                target_force
             ),
 
         "validation_target_energy_met":
             (
-                candidate_energy
-                <= config["validation"]
-                ["energy_rmse_target_mev_atom"]
+                candidate_validation_energy
+                <=
+                target_energy
             ),
-
-        # ----------------------------------------------------------
-        # Test targets
-        # ----------------------------------------------------------
 
         "test_target_force_met":
             (
-                test_force
-                <= config["validation"]
-                ["force_rmse_target_mev_A"]
+                candidate_test_force
+                <=
+                target_force
             ),
 
         "test_target_energy_met":
             (
-                test_energy
-                <= config["validation"]
-                ["energy_rmse_target_mev_atom"]
+                candidate_test_energy
+                <=
+                target_energy
             ),
     }
-
-    # ------------------------------------------------------------------
-    # Save comparison at attempt level first.
-    #
-    # package_candidate() will copy it into results/.
-    # ------------------------------------------------------------------
 
     comparison_path = (
         attempt_dir
@@ -2478,157 +3015,310 @@ def main():
     comparison_path.write_text(
         json.dumps(
             comparison,
-            indent=4
+            indent=4,
         )
-        + "\n"
+        +
+        "\n"
     )
 
-    # ------------------------------------------------------------------
-    # STEP 13
-    #
-    # Create final model and results packages.
-    # ------------------------------------------------------------------
+    # --------------------------------------------------------
+    # STEP 14
+    # --------------------------------------------------------
 
     print()
     print("=" * 70)
-    print("STEP 13: PACKAGE MODEL AND RESULTS")
+    print(
+        "STEP 14: CREATE "
+        "TRAJECTORY-WISE RESULTS"
+    )
     print("=" * 70)
 
-    model_package = package_candidate(
-        attempt_dir=attempt_dir,
+    validation_before_after = []
 
-        candidate_model=candidate_model,
+    candidate_validation_by_index = {
+        int(
+            row[
+                "configuration"
+            ]
+        ):
+            row
 
-        work=work,
+        for row
+        in candidate_validation_rows
+    }
 
-        source_model_dir=model_dir,
+    for row in source_validation_rows:
 
-        source_model=source,
+        index = int(
+            row[
+                "configuration"
+            ]
+        )
 
-        source_checkpoint=source_checkpoint,
+        candidate_row = (
+            candidate_validation_by_index.get(
+                index,
+                {},
+            )
+        )
 
-        source_epoch=source_epoch,
+        validation_before_after.append(
+            {
+                "configuration":
+                    index,
 
-        training_path=training_path,
+                "trajectory":
+                    row[
+                        "trajectory"
+                    ],
 
-        validation_set=validation_set,
+                "timestep":
+                    row[
+                        "timestep"
+                    ],
 
-        test_set=test_set,
+                "source_force_rmse_mev_A":
+                    float(
+                        row[
+                            "force_rmse_mev_A"
+                        ]
+                    ),
 
-        comparison=comparison,
+                "candidate_force_rmse_mev_A":
+                    float(
+                        candidate_row.get(
+                            "force_rmse_mev_A",
+                            float("nan"),
+                        )
+                    ),
 
-        config_path=args.config,
+                "source_energy_error_mev_atom":
+                    float(
+                        row[
+                            "energy_error_mev_atom"
+                        ]
+                    ),
+
+                "candidate_energy_error_mev_atom":
+                    float(
+                        candidate_row.get(
+                            "energy_error_mev_atom",
+                            float("nan"),
+                        )
+                    ),
+            }
+        )
+
+    test_before_after = []
+
+    candidate_test_by_index = {
+        int(
+            row[
+                "configuration"
+            ]
+        ):
+            row
+
+        for row
+        in candidate_test_rows
+    }
+
+    for row in source_test_rows:
+
+        index = int(
+            row[
+                "configuration"
+            ]
+        )
+
+        candidate_row = (
+            candidate_test_by_index.get(
+                index,
+                {},
+            )
+        )
+
+        test_before_after.append(
+            {
+                "configuration":
+                    index,
+
+                "trajectory":
+                    row[
+                        "trajectory"
+                    ],
+
+                "timestep":
+                    row[
+                        "timestep"
+                    ],
+
+                "source_force_rmse_mev_A":
+                    float(
+                        row[
+                            "force_rmse_mev_A"
+                        ]
+                    ),
+
+                "candidate_force_rmse_mev_A":
+                    float(
+                        candidate_row.get(
+                            "force_rmse_mev_A",
+                            float("nan"),
+                        )
+                    ),
+
+                "source_energy_error_mev_atom":
+                    float(
+                        row[
+                            "energy_error_mev_atom"
+                        ]
+                    ),
+
+                "candidate_energy_error_mev_atom":
+                    float(
+                        candidate_row.get(
+                            "energy_error_mev_atom",
+                            float("nan"),
+                        )
+                    ),
+            }
+        )
+
+    validation_before_after_csv = (
+        attempt_dir
+        /
+        "validation_before_after.csv"
     )
 
-    # ------------------------------------------------------------------
-    # Final status
-    # ------------------------------------------------------------------
+    test_before_after_csv = (
+        attempt_dir
+        /
+        "test_before_after.csv"
+    )
+
+    write_csv(
+        validation_before_after_csv,
+        validation_before_after,
+    )
+
+    write_csv(
+        test_before_after_csv,
+        test_before_after,
+    )
+
+    trajectory_excel = (
+        attempt_dir
+        /
+        "trajectory_error_results.xlsx"
+    )
+
+    create_excel_workbook(
+        trajectory_excel,
+        {
+            "validation_before_after":
+                validation_before_after,
+
+            "test_before_after":
+                test_before_after,
+
+            "validation_summary_before":
+                source_validation_trajectory_rows,
+
+            "validation_summary_after":
+                candidate_validation_trajectory_rows,
+
+            "test_summary_before":
+                source_test_trajectory_rows,
+
+            "test_summary_after":
+                candidate_test_trajectory_rows,
+
+            "training_pool_summary":
+                pool_trajectory_rows,
+
+            "selected_problematic":
+                selected_problematic_rows,
+        },
+    )
+
+    # --------------------------------------------------------
+    # STEP 15
+    # --------------------------------------------------------
+
+    print()
+    print("=" * 70)
+    print(
+        "STEP 15: PACKAGE "
+        "MODEL AND RESULTS"
+    )
+    print("=" * 70)
 
     (
-        attempt_dir
-        / "STATUS"
-    ).write_text(
+        model_package,
+        results_dir,
+    ) = package_candidate(
+        attempt_dir=attempt_dir,
+        candidate_model=candidate_model,
+        work=work,
+        source_model=source,
+        source_checkpoint=source_checkpoint,
+        source_epoch=source_epoch,
+        training_path=training_path,
+        validation_set=validation_set,
+        test_set=test_set,
+        comparison=comparison,
+        config_path=config_path,
+    )
+
+    status_file.write_text(
         "READY_FOR_MANUAL_REVIEW\n"
     )
 
-    # ------------------------------------------------------------------
-    # Final report
-    # ------------------------------------------------------------------
-
     print()
     print("=" * 70)
-    print("MODEL UPDATE COMPLETE")
+    print(
+        "MODEL UPDATE COMPLETE"
+    )
     print("=" * 70)
 
     print(
         json.dumps(
             comparison,
-            indent=2
+            indent=2,
         )
     )
 
     print()
-
     print(
-        "============================================================"
-    )
-
-    print(
-        "CANDIDATE MODEL PACKAGE"
-    )
-
-    print(
-        "============================================================"
-    )
-
-    print(
+        f"Candidate model package:\n"
         f"{model_package}"
     )
 
     print()
-
     print(
-        "RESULTS"
-    )
-
-    print(
-        f"{attempt_dir / 'results'}"
+        f"Results directory:\n"
+        f"{results_dir}"
     )
 
     print()
-
     print(
-        "REVIEW COMPARISON"
-    )
-
-    print(
-        f"{attempt_dir / 'results' / 'comparison.json'}"
+        f"Trajectory Excel file:\n"
+        f"{trajectory_excel}"
     )
 
     print()
-
     print(
         "IMPORTANT:"
     )
 
     print(
-        "The candidate has NOT been automatically promoted."
+        "The candidate has NOT been automatically "
+        "promoted to models/."
     )
-
-    print(
-        "Manual review is required."
-    )
-
-    print()
-
-    print(
-        "If approved manually, copy the model directory to"
-    )
-
-    print(
-        "the next approved model directory, for example:"
-    )
-
-    print()
-
-    print(
-        f"models/CF3-CHF-CHF2_ea_002/"
-    )
-
-    print()
-
-    print(
-        "Do NOT overwrite the existing approved model."
-    )
-
-    print()
 
     return 0
 
-
-# ----------------------------------------------------------------------
-# Entry point
-# ----------------------------------------------------------------------
 
 if __name__ == "__main__":
 
