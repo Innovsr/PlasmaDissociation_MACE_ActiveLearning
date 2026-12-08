@@ -1,0 +1,82 @@
+{
+    "HPC": {
+        "machine": "aire",
+        "account": "chmdsh_project",
+        "partition": "gpu",
+        "qos": "",
+        "gres": "gpu:1",
+        "cpus": 16,
+        "memory": 200,
+        "time": "2-00:00:00",
+        "runfolder": "/mnt/scratch/$USER/HFC236ea_model_2000/05_existing_data_training"
+    },
+    "source": {
+	"run_root": "/mnt/scratch/$USER/HFC236ea_model_2000/00_bootstrap",
+        "output_root": "/mnt/scratch/$USER/HFC236ea_model_2000/05_existing_data_training"
+    },
+
+    "selected_trajectories": [
+        1,
+        2,
+        3,
+	5,
+	6,
+	14,
+	17,
+	25,
+	52,
+	36
+    ],
+
+    "frame_selection": {
+        "stride": 3
+    },
+
+    "dataset_split": {
+        "training_percent": 80,
+        "validation_percent": 10,
+        "test_percent": 10,
+        "seed": 42
+    },
+
+    "model": {
+        "name": "existing_data_HFC236ea"
+    },
+
+    "mace": {
+        "command": "mace_run_train",
+        "device": "cuda",
+
+        "energy_key": "REF_energy",
+        "forces_key": "REF_forces",
+
+        "model": "MACE",
+
+        "r_max": 5.0,
+        "radial_type": "bessel",
+        "num_radial_basis": 8,
+        "num_cutoff_basis": 5,
+
+        "max_ell": 2,
+        "correlation": 3,
+        "num_interactions": 3,
+
+        "hidden_irreps": "128x0e + 128x1o + 128x2e",
+
+        "batch_size": 8,
+        "valid_batch_size": 8,
+
+        "energy_weight": 1.0,
+        "forces_weight": 2.0,
+
+        "lr": 0.0002,
+
+        "max_num_epochs": 100,
+        "patience": 5,
+        "eval_interval": 1,
+
+        "default_dtype": "float64",
+
+        "seed": 42
+    }
+}

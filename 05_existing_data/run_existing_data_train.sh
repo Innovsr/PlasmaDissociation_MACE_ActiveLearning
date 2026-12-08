@@ -2,12 +2,14 @@
 
 set -euo pipefail
 
-
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-
-#CONFIG="${1:-$SCRIPT_DIR/configs/existing_data_training.json}"
+if [[ -n "${PROJECT_ROOT:-}" ]]; then
+    ROOT="$PROJECT_ROOT"
+    SCRIPT_DIR="$ROOT/05_existing_data"
+else
+    ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+fi
 
 if [[ "${1:-}" == "--worker" ]]; then
     CONFIG="${CONFIG_PATH:?CONFIG_PATH is required for worker}"
@@ -15,6 +17,8 @@ else
     CONFIG="${1:-$ROOT/configs/existing_data_training.json}"
 fi
 
+# Convert config path to an absolute path.
+CONFIG="$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")"
 
 # ============================================================
 # READ HPC CONFIGURATION
@@ -266,7 +270,7 @@ CONFIG_PATH="$CONFIG",\
 PARENT_JOB_ID="$SLURM_JOB_ID" \
             --output="$LOG_DIR/existing_data_%j.out" \
             --error="$LOG_DIR/existing_data_%j.err" \
-            "$SCRIPT_DIR/run_existing_data_train.sh" \
+	    "$ROOT/05_existing_data/run_existing_data_train.sh" \
             --worker
     )"
 
