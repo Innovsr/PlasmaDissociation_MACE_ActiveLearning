@@ -1,12 +1,14 @@
+
 #!/usr/bin/env python3
 
 import argparse
 import csv
 import json
+import sys
 
 import numpy as np
 
-from ase.io import read
+from ase.io import iread
 from mace.calculators import MACECalculator
 
 
@@ -92,16 +94,89 @@ def main():
         default="",
     )
 
+    parser.add_argument(
+        "--progress-interval",
+        type=int,
+        default=500,
+        help=(
+            "Print progress every N configurations. "
+            "Default: 500."
+        ),
+    )
+
     args = parser.parse_args()
 
 
     # ========================================================
-    # READ DATA
+    # START
     # ========================================================
 
-    frames = read(
-        args.validation,
-        index=":",
+    print()
+    print(
+        "============================================================",
+        flush=True,
+    )
+
+    print(
+        "MACE VALIDATION",
+        flush=True,
+    )
+
+    print(
+        "============================================================",
+        flush=True,
+    )
+
+    print(
+        f"Model      : {args.model}",
+        flush=True,
+    )
+
+    print(
+        f"Validation : {args.validation}",
+        flush=True,
+    )
+
+    print(
+        f"Output     : {args.output}",
+        flush=True,
+    )
+
+    print(
+        f"Device     : {args.device}",
+        flush=True,
+    )
+
+    print(
+        f"Dtype      : {args.default_dtype}",
+        flush=True,
+    )
+
+    print(
+        f"Progress   : every {args.progress_interval} configurations",
+        flush=True,
+    )
+
+    print(
+        "============================================================",
+        flush=True,
+    )
+
+
+    if args.progress_interval <= 0:
+
+        raise SystemExit(
+            "--progress-interval must be greater than zero."
+        )
+
+
+    # ========================================================
+    # CREATE MACE CALCULATOR
+    # ========================================================
+
+    print(
+        "Loading MACE model...",
+        flush=True,
     )
 
     calc = MACECalculator(
@@ -110,104 +185,191 @@ def main():
         default_dtype=args.default_dtype,
     )
 
+    print(
+        "MACE model loaded.",
+        flush=True,
+    )
 
-    rows = []
 
-    energy_ref = []
-    energy_pred = []
+    # ========================================================
+    # CSV SETUP
+    # ========================================================
 
-    force_ref = []
-    force_pred = []
+    fieldnames = [
+        "configuration",
+        "trajectory",
+        "timestep",
+        "n_atoms",
+        "energy_error_mev_atom",
+        "abs_energy_error_mev_atom",
+        "force_rmse_mev_A",
+        "max_force_error_mev_A",
+    ]
+
+
+    # Open the output immediately.
+    #
+    # This is important because the file will now exist while
+    # validation is still running.
+    output_file = open(
+        args.output,
+        "w",
+        newline="",
+        buffering=1,
+    )
+
+    writer = csv.DictWriter(
+        output_file,
+        fieldnames=fieldnames,
+    )
+
+    writer.writeheader()
+
+    output_file.flush()
+
+
+    # ========================================================
+    # RUNNING METRICS
+    # ========================================================
+
+    n_configurations = 0
+
+    energy_squared_error_sum = 0.0
+
+    force_squared_error_sum = 0.0
+
+    force_component_count = 0
 
 
     # ========================================================
     # EVALUATE
     # ========================================================
 
-    for index, atoms in enumerate(
-        frames
-    ):
+    print(
+        "Starting configuration evaluation...",
+        flush=True,
+    )
 
-        if (
-            "REF_energy"
-            not in atoms.info
-            or
-            "REF_forces"
-            not in atoms.arrays
+    try:
+
+        for index, atoms in enumerate(
+            iread(
+                args.validation,
+                index=":",
+            )
         ):
 
-            raise KeyError(
-                "Missing REF_energy or REF_forces "
-                f"in configuration {index}"
-            )
+            # ------------------------------------------------
+            # CHECK REFERENCE DATA
+            # ------------------------------------------------
 
-
-        atoms.calc = calc
-
-
-        ref_energy = (
-            float(
-                atoms.info[
-                    "REF_energy"
-                ]
-            )
-            / len(atoms)
-        )
-
-        pred_energy = (
-            float(
-                atoms.get_potential_energy()
-            )
-            / len(atoms)
-        )
-
-
-        ref_forces = np.asarray(
-            atoms.arrays[
+            if (
+                "REF_energy"
+                not in atoms.info
+                or
                 "REF_forces"
-            ]
-        )
+                not in atoms.arrays
+            ):
 
-        pred_forces = np.asarray(
-            atoms.get_forces()
-        )
-
-
-        force_error = (
-            np.sqrt(
-                np.mean(
-                    (
-                        pred_forces
-                        -
-                        ref_forces
-                    ) ** 2
+                raise KeyError(
+                    "Missing REF_energy or REF_forces "
+                    f"in configuration {index}"
                 )
-            )
-            * EV2MEV
-        )
 
 
-        energy_error = (
-            pred_energy
-            -
-            ref_energy
-        ) * EV2MEV
+            # ------------------------------------------------
+            # ASSIGN CALCULATOR
+            # ------------------------------------------------
+
+            atoms.calc = calc
 
 
-        max_force_error = (
-            np.max(
-                np.abs(
-                    pred_forces
-                    -
-                    ref_forces
+            # ------------------------------------------------
+            # ENERGY
+            # ------------------------------------------------
+
+            ref_energy = (
+                float(
+                    atoms.info[
+                        "REF_energy"
+                    ]
                 )
+                /
+                len(atoms)
             )
-            * EV2MEV
-        )
+
+            pred_energy = (
+                float(
+                    atoms.get_potential_energy()
+                )
+                /
+                len(atoms)
+            )
 
 
-        rows.append(
-            {
+            energy_error = (
+                pred_energy
+                -
+                ref_energy
+            ) * EV2MEV
+
+            abs_energy_error = abs(
+                energy_error
+            )
+
+
+            # ------------------------------------------------
+            # FORCES
+            # ------------------------------------------------
+
+            ref_forces = np.asarray(
+                atoms.arrays[
+                    "REF_forces"
+                ],
+                dtype=float,
+            )
+
+            pred_forces = np.asarray(
+                atoms.get_forces(),
+                dtype=float,
+            )
+
+
+            force_difference = (
+                pred_forces
+                -
+                ref_forces
+            )
+
+
+            force_error = (
+                np.sqrt(
+                    np.mean(
+                        force_difference
+                        ** 2
+                    )
+                )
+                *
+                EV2MEV
+            )
+
+
+            max_force_error = (
+                np.max(
+                    np.abs(
+                        force_difference
+                    )
+                )
+                *
+                EV2MEV
+            )
+
+
+            # ------------------------------------------------
+            # WRITE CONFIGURATION RESULT IMMEDIATELY
+            # ------------------------------------------------
+
+            row = {
                 "configuration":
                     index,
 
@@ -229,9 +391,7 @@ def main():
                     energy_error,
 
                 "abs_energy_error_mev_atom":
-                    abs(
-                        energy_error
-                    ),
+                    abs_energy_error,
 
                 "force_rmse_mev_A":
                     force_error,
@@ -239,23 +399,96 @@ def main():
                 "max_force_error_mev_A":
                     max_force_error,
             }
-        )
 
 
-        energy_ref.append(
-            ref_energy
-        )
+            writer.writerow(
+                row
+            )
 
-        energy_pred.append(
-            pred_energy
-        )
+            output_file.flush()
 
-        force_ref.append(
-            ref_forces.ravel()
-        )
 
-        force_pred.append(
-            pred_forces.ravel()
+            # ------------------------------------------------
+            # UPDATE RUNNING METRICS
+            # ------------------------------------------------
+
+            energy_squared_error_sum += (
+                energy_error
+                /
+                EV2MEV
+            ) ** 2
+
+            force_squared_error_sum += (
+                np.sum(
+                    force_difference
+                    ** 2
+                )
+            )
+
+            force_component_count += (
+                force_difference.size
+            )
+
+            n_configurations += 1
+
+
+            # ------------------------------------------------
+            # PROGRESS REPORT
+            # ------------------------------------------------
+
+            if (
+                n_configurations
+                %
+                args.progress_interval
+                == 0
+            ):
+
+                current_energy_rmse = (
+                    np.sqrt(
+                        energy_squared_error_sum
+                        /
+                        n_configurations
+                    )
+                    *
+                    EV2MEV
+                )
+
+                current_force_rmse = (
+                    np.sqrt(
+                        force_squared_error_sum
+                        /
+                        force_component_count
+                    )
+                    *
+                    EV2MEV
+                )
+
+                print(
+                    f"Progress: "
+                    f"{n_configurations} configurations | "
+                    f"Energy RMSE: "
+                    f"{current_energy_rmse:.3f} meV/atom | "
+                    f"Force RMSE: "
+                    f"{current_force_rmse:.3f} meV/A",
+                    flush=True,
+                )
+
+
+    finally:
+
+        output_file.flush()
+
+        output_file.close()
+
+
+    # ========================================================
+    # CHECK FOR EMPTY DATASET
+    # ========================================================
+
+    if n_configurations == 0:
+
+        raise SystemExit(
+            "No configurations were found in the validation dataset."
         )
 
 
@@ -263,73 +496,26 @@ def main():
     # OVERALL METRICS
     # ========================================================
 
-    energy_ref = np.asarray(
-        energy_ref
-    )
-
-    energy_pred = np.asarray(
-        energy_pred
-    )
-
-    force_ref = np.concatenate(
-        force_ref
-    )
-
-    force_pred = np.concatenate(
-        force_pred
-    )
-
-
     energy_rmse = (
         np.sqrt(
-            np.mean(
-                (
-                    energy_pred
-                    -
-                    energy_ref
-                ) ** 2
-            )
+            energy_squared_error_sum
+            /
+            n_configurations
         )
-        * EV2MEV
+        *
+        EV2MEV
     )
 
 
     force_rmse = (
         np.sqrt(
-            np.mean(
-                (
-                    force_pred
-                    -
-                    force_ref
-                ) ** 2
-            )
+            force_squared_error_sum
+            /
+            force_component_count
         )
-        * EV2MEV
+        *
+        EV2MEV
     )
-
-
-    # ========================================================
-    # WRITE CSV
-    # ========================================================
-
-    with open(
-        args.output,
-        "w",
-        newline="",
-    ) as f:
-
-        writer = csv.DictWriter(
-            f,
-            fieldnames=list(
-                rows[0].keys()
-            ),
-        )
-
-        writer.writeheader()
-
-        writer.writerows(
-            rows
-        )
 
 
     # ========================================================
@@ -349,7 +535,9 @@ def main():
             ),
 
         "n_configurations":
-            len(frames),
+            int(
+                n_configurations
+            ),
     }
 
 
@@ -366,23 +554,75 @@ def main():
                 indent=4,
             )
 
+        print(
+            f"Summary written to: "
+            f"{args.summary}",
+            flush=True,
+        )
 
+
+    # ========================================================
+    # FINAL OUTPUT
+    # ========================================================
+
+    print()
     print(
-        f"Energy RMSE: "
-        f"{energy_rmse:.3f} meV/atom"
+        "============================================================",
+        flush=True,
     )
 
     print(
-        f"Force RMSE : "
-        f"{force_rmse:.3f} meV/A"
+        "MACE VALIDATION COMPLETE",
+        flush=True,
     )
 
     print(
-        f"Per-configuration results: "
-        f"{args.output}"
+        "============================================================",
+        flush=True,
     )
+
+    print(
+        f"Configurations : "
+        f"{n_configurations}",
+        flush=True,
+    )
+
+    print(
+        f"Energy RMSE    : "
+        f"{energy_rmse:.3f} meV/atom",
+        flush=True,
+    )
+
+    print(
+        f"Force RMSE     : "
+        f"{force_rmse:.3f} meV/A",
+        flush=True,
+    )
+
+    print(
+        f"Results        : "
+        f"{args.output}",
+        flush=True,
+    )
+
+    if args.summary:
+
+        print(
+            f"Summary        : "
+            f"{args.summary}",
+            flush=True,
+        )
+
+    print(
+        "============================================================",
+        flush=True,
+    )
+
+    return 0
 
 
 if __name__ == "__main__":
 
-    main()
+    raise SystemExit(
+        main()
+    )

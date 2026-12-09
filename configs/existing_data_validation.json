@@ -1,20 +1,21 @@
 {
     "HPC": {
-	"machine": "aire"
+	"machine": "calder"
     },
 
     "source": {
-        "run_root": "/mnt/scratch/$USER/HFC236ea_model_2000/00_bootstrap"
+        "run_root": "/scratch-aire/$USER/HFC236ea_model_2000/00_bootstrap"
     },
 
     "output": {
-        "output_root": "/mnt/scratch/$USER/HFC236ea_model_2000/05_existing_data_validation"
+        "output_root": "/scratch-calder/users/lgjs798/HFC236ea_model_2000/05_existing_data_validation"
     },
 
-    "selected_trajectories": [4,7,8,9,10,11,12,13,15,16,18,19,20,35,34,45,46,49,70,76
+    "selected_trajectories": [4,7,8,9,20,35,34,45,46,49,70,76
     ],
 
     "frame_selection": {
-        "mode": "every"
+        "mode": "stride",
+        "stride": 3
     }
 }

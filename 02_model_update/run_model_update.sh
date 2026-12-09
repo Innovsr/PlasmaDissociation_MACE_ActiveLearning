@@ -3,90 +3,309 @@
 # ============================================================
 # MODEL UPDATE WORKFLOW
 #
-# Normal use:
+# Supports:
+#     Aire
+#     Calder
 #
-#     bash run_model_update.sh
+# The machine is selected ONLY in:
 #
-# Worker mode:
+#     configs/update_model.json
 #
-#     bash run_model_update.sh --worker
+# Example:
+#
+#     "HPC": {
+#         "machine": "aire",
+#         "Runfolder": "HFC236ea_model_2000"
+#     }
+#
+# or:
+#
+#     "HPC": {
+#         "machine": "calder",
+#         "Runfolder": "HFC236ea_model_2000"
+#     }
+#
+# Machine-specific Slurm/module settings are kept HERE,
+# not in update_model.json.
 #
 # ============================================================
 #
-# AUTOMATIC RESTART DESIGN
-# ------------------------
+# NORMAL USE:
 #
-# A continuation job is submitted before training starts.
+#     ./run_model_update.sh
 #
-# The continuation uses afterany, BUT it does NOT blindly
-# continue.
+# WORKER MODE:
 #
-# When the continuation starts it checks the parent job state.
+#     ./run_model_update.sh --worker
 #
-# ONLY:
+# ============================================================
 #
-#     TIMEOUT
+# AUTOMATIC TIMEOUT RESTART
 #
-# allows the continuation to run MACE with --restart_latest.
+# A continuation job is submitted before model_update.py starts.
 #
-# COMPLETED / CANCELLED / FAILED / etc.
-# causes the continuation to exit immediately.
+# The continuation has an afterany dependency.
 #
-# This prevents an infinite restart chain.
+# When it starts it checks the parent job state.
+#
+# ONLY TIMEOUT allows continuation.
+#
+# COMPLETED / CANCELLED / FAILED / OOM / NODE_FAIL / etc.
+# causes the continuation to exit.
 #
 # ============================================================
 
 set -euo pipefail
 
+
 # ============================================================
-# AUTOMATIC CONDA ENVIRONMENT FOR LAUNCHER
+# BASIC PATHS
 # ============================================================
 
-ENV_NAME="mace_env"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
-if ! command -v conda >/dev/null 2>&1; then
-    module load miniforge
-fi
+CONFIG="$PROJECT_ROOT/configs/update_model.json"
 
-if ! command -v conda >/dev/null 2>&1; then
-    echo "ERROR: Conda is not available after loading Miniforge."
+
+# ============================================================
+# CHECK CONFIGURATION FILE
+# ============================================================
+
+if [[ ! -f "$CONFIG" ]]; then
+
+    echo "ERROR: Configuration file not found:"
+    echo "$CONFIG"
+
     exit 1
+
 fi
+
+
+# ============================================================
+# READ MACHINE AND BASIC SETTINGS
+#
+# We use the system Python only for reading JSON.
+# The actual conda environment is loaded afterwards.
+# ============================================================
+
+readarray -t CFG < <(
+    python3 - "$CONFIG" <<'PY'
+import json
+import sys
+
+config_file = sys.argv[1]
+
+with open(config_file) as f:
+    c = json.load(f)
+
+hpc = c["HPC"]
+env = c.get("environment", {})
+
+print(hpc["machine"])
+print(hpc["Runfolder"])
+print(c.get("attempt_id", "attempt_001"))
+print(env.get("conda_env", "mace_env"))
+PY
+)
+
+
+MACHINE="${CFG[0]}"
+RUNFOLDER="${CFG[1]}"
+ATTEMPT="${CFG[2]}"
+ENV_NAME="${CFG[3]}"
+
+
+# ============================================================
+# MACHINE-SPECIFIC HPC SETTINGS
+#
+# KEEP THESE SETTINGS HERE.
+#
+# DO NOT put them in update_model.json.
+# ============================================================
+case "$MACHINE" in
+
+    aire)
+
+        PARTITION="gpu"
+        QOS="funded_qos"
+        GRES="gpu:1"
+
+        CORES="16"
+        HOURS="2-00:00:00"
+        MEM="200"
+
+        SCRATCH_ROOT="/mnt/scratch"
+
+        MODULE_MINIFORGE="miniforge"
+
+        ;;
+
+
+    calder)
+
+        PARTITION="calder-gpu-hopper"
+        QOS="funded_qos"
+        GRES="gpu:1"
+
+        CORES="16"
+        HOURS="2-00:00:00"
+        MEM="200"
+
+        SCRATCH_ROOT="/scratch-calder/users"
+
+        MODULE_CALDER="calder/hopper"
+        MODULE_MINIFORGE="miniforge3/26.1.1-3"
+
+        ;;
+
+
+    *)
+
+        echo "ERROR: Unknown machine:"
+        echo "$MACHINE"
+
+        exit 1
+
+        ;;
+
+esac
+
+#case "$MACHINE" in
+#
+#    aire)
+#
+#        PARTITION="gpu"
+#        QOS="funded_qos"
+#        GRES="gpu:1"
+#
+#        CORES="16"
+#        HOURS="2-00:00:00"
+#        MEM="200"
+#
+#        MODULE_MINIFORGE="miniforge"
+#
+#        ;;
+#
+#
+#    calder)
+#
+#        PARTITION="calder-gpu-hopper"
+#        QOS="funded_qos"
+#        GRES="gpu:1"
+#
+#        CORES="16"
+#        HOURS="2-00:00:00"
+#        MEM="200"
+#
+#        MODULE_CALDER="calder/hopper"
+#        MODULE_MINIFORGE="miniforge3/26.1.1-3"
+#
+#        ;;
+#
+#
+#    *)
+#
+#        echo "ERROR: Unknown machine:"
+#        echo "$MACHINE"
+#
+#        echo ""
+#        echo "Valid values are:"
+#        echo "    aire"
+#        echo "    calder"
+#
+#        exit 1
+#
+#        ;;
+#
+#esac
+
+
+# ============================================================
+# LOAD MACHINE-SPECIFIC MODULES
+# ============================================================
+
+if [[ "$MACHINE" == "aire" ]]; then
+
+    module load "$MODULE_MINIFORGE"
+
+elif [[ "$MACHINE" == "calder" ]]; then
+
+    module load "$MODULE_CALDER"
+    module load "$MODULE_MINIFORGE"
+
+fi
+
+
+# ============================================================
+# CHECK CONDA
+# ============================================================
+
+if ! command -v conda >/dev/null 2>&1; then
+
+    echo "ERROR: Conda is not available."
+
+    echo "Machine:"
+    echo "$MACHINE"
+
+    exit 1
+
+fi
+
+
+# ============================================================
+# INITIALISE CONDA
+# ============================================================
 
 CONDA_BASE="$(conda info --base)"
 
 source "$CONDA_BASE/etc/profile.d/conda.sh"
 
+
+# ============================================================
+# CHECK ENVIRONMENT
+# ============================================================
+
 if ! conda env list | awk '{print $1}' | grep -qx "$ENV_NAME"; then
+
     echo "ERROR: Conda environment '$ENV_NAME' does not exist."
+
     echo ""
+    echo "Machine:"
+    echo "$MACHINE"
+
+    echo ""
+    echo "Available environments:"
     conda env list
+
     exit 1
+
 fi
+
+
+# ============================================================
+# ACTIVATE ENVIRONMENT
+# ============================================================
 
 conda activate "$ENV_NAME"
 
 PYTHON="$(command -v python)"
 
+
 if [[ -z "$PYTHON" ]]; then
-    echo "ERROR: Python was not found in environment '$ENV_NAME'."
+
+    echo "ERROR: Python was not found."
+
     exit 1
+
 fi
 
-echo "Automatic environment activation:"
-echo "  Conda environment : $ENV_NAME"
-echo "  Python             : $PYTHON"
-echo ""
 
 # ============================================================
 # LAUNCHER MODE
 # ============================================================
 
 if [[ "${1:-}" != "--worker" ]]; then
-
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-    PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-    CONFIG="$PROJECT_ROOT/configs/update_model.json"
 
     echo ""
     echo "============================================================"
@@ -97,63 +316,38 @@ if [[ "${1:-}" != "--worker" ]]; then
     echo "CONFIG       = $CONFIG"
     echo ""
 
-    if [[ ! -f "$CONFIG" ]]; then
-        echo "ERROR: Configuration file not found:"
-        echo "$CONFIG"
-        exit 1
-    fi
+    echo "Machine      = $MACHINE"
+    echo "Environment  = $ENV_NAME"
+    echo "Account      = chmdsh_project"
+    echo "Partition    = $PARTITION"
+    echo "QOS          = $QOS"
+    echo "GRES         = $GRES"
+    echo "CPUs         = $CORES"
+    echo "Time         = $HOURS"
+    echo "Memory       = ${MEM}G"
+    echo "Runfolder    = $RUNFOLDER"
+    echo "Attempt      = $ATTEMPT"
 
+    echo ""
+    echo "Python       = $PYTHON"
 
-    # ========================================================
-    # READ HPC SETTINGS
-    # ========================================================
-
-    readarray -t CFG < <(
-	"$PYTHON" - "$CONFIG" <<'PY'
-import json
-import sys
-
-config_file = sys.argv[1]
-
-with open(config_file) as f:
-    c = json.load(f)
-
-hpc = c["HPC"]
-
-print(hpc["account"])
-print(hpc["cores"])
-print(hpc["hours"])
-print(hpc["memory"])
-print(hpc["Runfolder"])
-print(c["attempt_id"])
-PY
-    )
-
-    ACCOUNT="${CFG[0]}"
-    CORES="${CFG[1]}"
-    HOURS="${CFG[2]}"
-    MEM="${CFG[3]}"
-    RUNFOLDER="${CFG[4]}"
-    ATTEMPT="${CFG[5]}"
+    echo "============================================================"
+    echo ""
 
 
     # ========================================================
     # SLURM LOG DIRECTORY
     # ========================================================
 
-    SLURM_LOG_DIR="/mnt/scratch/$USER/$RUNFOLDER/02_model_update/$ATTEMPT/slurm_logs"
+    #SLURM_LOG_DIR="/mnt/scratch/$USER/$RUNFOLDER/02_model_update/$ATTEMPT/slurm_logs"
+    SLURM_LOG_DIR="$SCRATCH_ROOT/$USER/$RUNFOLDER/02_model_update/$ATTEMPT/slurm_logs"
 
     mkdir -p "$SLURM_LOG_DIR"
 
 
-    echo "Account     = $ACCOUNT"
-    echo "CPUs        = $CORES"
-    echo "Time        = $HOURS"
-    echo "Memory      = ${MEM}G"
-    echo "Runfolder   = $RUNFOLDER"
-    echo "Attempt     = $ATTEMPT"
-    echo "SLURM logs  = $SLURM_LOG_DIR"
+    echo "SLURM logs   = $SLURM_LOG_DIR"
 
+    echo ""
     echo "============================================================"
     echo ""
 
@@ -165,10 +359,11 @@ PY
     JOB_ID="$(
         sbatch \
             --parsable \
-            --export=ALL,PROJECT_ROOT="$PROJECT_ROOT" \
-            --account="$ACCOUNT" \
-            --partition=gpu \
-            --gres=gpu:1 \
+            --export=ALL,PROJECT_ROOT="$PROJECT_ROOT",MODEL_UPDATE_SCRATCH="$SCRATCH_ROOT"\
+            --account="chmdsh_project" \
+            --partition="$PARTITION" \
+            --qos="$QOS" \
+            --gres="$GRES" \
             --cpus-per-task="$CORES" \
             --mem="${MEM}G" \
             --time="$HOURS" \
@@ -224,8 +419,13 @@ echo "============================================================"
 
 echo "Job ID       : ${SLURM_JOB_ID:-UNKNOWN}"
 echo "Node         : $(hostname)"
+echo "Machine      : $MACHINE"
 echo "ROOT         : $ROOT"
 echo "CONFIG       : $CONFIG"
+echo "Environment  : $ENV_NAME"
+echo "Partition    : $PARTITION"
+echo "QOS          : $QOS"
+echo "GPU          : $GRES"
 
 echo "============================================================"
 echo ""
@@ -256,72 +456,82 @@ fi
 
 
 # ============================================================
-# LOAD CONDA
-# ============================================================
-
-module load miniforge
-
-source "$(conda info --base)/etc/profile.d/conda.sh"
-
-conda activate mace_env
-
-PYTHON="$(command -v python)"
-
-echo "Python       : $PYTHON"
-
-echo ""
-
-
-# ============================================================
-# ENVIRONMENT CHECK
+# CHECK PYTHON / MACE ENVIRONMENT
 # ============================================================
 
 echo "============================================================"
 echo "ENVIRONMENT CHECK"
 echo "============================================================"
 
-"$PYTHON" -c 'import sys, ase, mace, torch; print("Python       :", sys.executable); print("ASE          :", ase.__version__); print("MACE         :", getattr(mace, "__version__", "unknown")); print("PyTorch      :", torch.__version__); print("CUDA         :", torch.cuda.is_available()); print("GPU          :", torch.cuda.get_device_name(0) if torch.cuda.is_available() else "None")'
+"$PYTHON" - <<'PY'
+import sys
+import torch
+import ase
+import mace
+
+print("Python       :", sys.executable)
+print("ASE          :", ase.__version__)
+print("MACE         :", getattr(mace, "__version__", "unknown"))
+print("PyTorch      :", torch.__version__)
+print("CUDA         :", torch.cuda.is_available())
+
+if torch.cuda.is_available():
+    print("CUDA runtime :", torch.version.cuda)
+    print("GPU          :", torch.cuda.get_device_name(0))
+else:
+    print("GPU          : None")
+PY
 
 echo "============================================================"
 echo ""
 
 
 # ============================================================
-# READ CONFIGURATION
+# CHECK CUDA REQUIREMENT
 # ============================================================
 
-readarray -t CFG < <(
+REQUIRE_CUDA="$(
     "$PYTHON" - "$CONFIG" <<'PY'
 import json
 import sys
 
-config_file = sys.argv[1]
-
-with open(config_file) as f:
+with open(sys.argv[1]) as f:
     c = json.load(f)
 
-print(c["HPC"]["account"])
-print(c["HPC"]["cores"])
-print(c["HPC"]["hours"])
-print(c["HPC"]["memory"])
-print(c["HPC"]["Runfolder"])
-print(c["attempt_id"])
-PY
+print(
+    str(
+        c.get("environment", {})
+         .get("require_cuda", True)
+    ).lower()
 )
+PY
+)"
 
-ACCOUNT="${CFG[0]}"
-CORES="${CFG[1]}"
-HOURS="${CFG[2]}"
-MEM="${CFG[3]}"
-RUNFOLDER="${CFG[4]}"
-ATTEMPT="${CFG[5]}"
+
+if [[ "$REQUIRE_CUDA" == "true" ]]; then
+
+    CUDA_AVAILABLE="$(
+        "$PYTHON" -c \
+        "import torch; print(torch.cuda.is_available())"
+    )"
+
+    if [[ "$CUDA_AVAILABLE" != "True" ]]; then
+
+        echo "ERROR: CUDA is required but is not available."
+
+        exit 1
+
+    fi
+
+fi
 
 
 # ============================================================
 # SCRATCH DIRECTORIES
 # ============================================================
 
-SCRATCH="/mnt/scratch/$USER/$RUNFOLDER/02_model_update/$ATTEMPT"
+#SCRATCH="/mnt/scratch/$USER/$RUNFOLDER/02_model_update/$ATTEMPT"
+SCRATCH="$SCRATCH_ROOT/$USER/$RUNFOLDER/02_model_update/$ATTEMPT"
 
 STATUS="$SCRATCH/STATUS"
 
@@ -361,11 +571,12 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
 
 
     # ========================================================
-    # FIND PARENT SLURM STATE
+    # FIND PARENT STATE
     # ========================================================
 
     PARENT_STATE="$(
-        sacct -X \
+        sacct \
+            -X \
             -j "$PARENT_JOB_ID" \
             --format=State \
             --noheader \
@@ -381,7 +592,7 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
 
 
     # ========================================================
-    # ONLY TIMEOUT MAY CONTINUE
+    # ONLY TIMEOUT ALLOWS CONTINUATION
     # ========================================================
 
     case "$PARENT_STATE" in
@@ -394,11 +605,20 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
             ;;
 
 
+        COMPLETED|COMPLETED*)
+
+            echo "Parent job completed normally."
+            echo "No restart is required."
+
+            exit 0
+
+            ;;
+
+
         CANCELLED|CANCELLED*)
 
-            echo "Parent job was CANCELLED."
-            echo "NO restart will be submitted."
-            echo "Continuation worker terminating."
+            echo "Parent job was cancelled."
+            echo "No restart will be submitted."
 
             exit 0
 
@@ -407,9 +627,8 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
 
         FAILED|FAILED*)
 
-            echo "Parent job FAILED."
-            echo "NO restart will be submitted."
-            echo "Continuation worker terminating."
+            echo "Parent job failed."
+            echo "No restart will be submitted."
 
             exit 0
 
@@ -419,8 +638,7 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
         OUT_OF_MEMORY|OUT_OF_MEMORY*)
 
             echo "Parent job ran out of memory."
-            echo "NO automatic restart will be submitted."
-            echo "Continuation worker terminating."
+            echo "No restart will be submitted."
 
             exit 0
 
@@ -430,8 +648,7 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
         NODE_FAIL|NODE_FAIL*)
 
             echo "Parent job failed because of NODE_FAIL."
-            echo "NO automatic restart will be submitted."
-            echo "Continuation worker terminating."
+            echo "No restart will be submitted."
 
             exit 0
 
@@ -441,19 +658,7 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
         PREEMPTED|PREEMPTED*)
 
             echo "Parent job was PREEMPTED."
-            echo "NO automatic restart will be submitted."
-            echo "Continuation worker terminating."
-
-            exit 0
-
-            ;;
-
-
-        COMPLETED|COMPLETED*)
-
-            echo "Parent job COMPLETED normally."
-            echo "NO restart is required."
-            echo "Continuation worker terminating."
+            echo "No restart will be submitted."
 
             exit 0
 
@@ -463,8 +668,7 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
         DEADLINE|DEADLINE*)
 
             echo "Parent job reached a deadline."
-            echo "NO automatic restart will be submitted."
-            echo "Continuation worker terminating."
+            echo "No restart will be submitted."
 
             exit 0
 
@@ -475,9 +679,7 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
 
             echo "WARNING: Parent state could not be safely identified."
             echo "Parent state = ${PARENT_STATE:-UNKNOWN}"
-            echo ""
-            echo "NO automatic restart will be submitted."
-            echo "Continuation worker terminating."
+            echo "No automatic restart will be submitted."
 
             exit 0
 
@@ -493,7 +695,7 @@ fi
 
 
 # ============================================================
-# TERMINAL STATUS CHECK
+# CHECK FOR TERMINAL STATUS
 # ============================================================
 
 if [[ -f "$STATUS" ]]; then
@@ -547,14 +749,7 @@ fi
 
 
 # ============================================================
-# AUTOMATIC TIMEOUT CONTINUATION
-# ============================================================
-#
-# One child is prepared before training.
-#
-# The child will start because of afterany, but it will only
-# continue if the parent state is TIMEOUT.
-#
+# PREPARE AUTOMATIC TIMEOUT CONTINUATION
 # ============================================================
 
 NEXT_JOB_ID=""
@@ -572,15 +767,15 @@ if [[ "${MACE_AL_RESTART_CHAIN:-1}" == "1" ]]; then
 
         echo "Parent job  : $PARENT_JOB_ID"
         echo "Parent state: TIMEOUT"
-        echo "This is a genuine continuation."
 
     else
 
         echo "This is the first model-update worker."
-        echo "Preparing first timeout continuation."
 
     fi
 
+    echo ""
+    echo "Preparing continuation job."
     echo ""
 
 
@@ -591,11 +786,12 @@ if [[ "${MACE_AL_RESTART_CHAIN:-1}" == "1" ]]; then
     NEXT_JOB_ID="$(
         sbatch \
             --parsable \
-            --export=ALL,PROJECT_ROOT="$ROOT",PARENT_JOB_ID="$SLURM_JOB_ID" \
+            --export=ALL,PROJECT_ROOT="$ROOT",PARENT_JOB_ID="$SLURM_JOB_ID",MODEL_UPDATE_SCRATCH="$SCRATCH_ROOT"\
             --dependency="afterany:${SLURM_JOB_ID}" \
-            --account="$ACCOUNT" \
-            --partition=gpu \
-            --gres=gpu:1 \
+            --account="chmdsh_project" \
+            --partition="$PARTITION" \
+            --qos="$QOS" \
+            --gres="$GRES" \
             --cpus-per-task="$CORES" \
             --mem="${MEM}G" \
             --time="$HOURS" \
@@ -619,12 +815,10 @@ if [[ "${MACE_AL_RESTART_CHAIN:-1}" == "1" ]]; then
     echo "actually reaches SLURM TIMEOUT."
 
     echo ""
-
     echo "If this job completes normally, the next job"
-    echo "will be cancelled."
+    echo "will start briefly and then exit."
 
     echo ""
-
     echo "If this job is cancelled or fails, the next job"
     echo "will start briefly, detect the parent state,"
     echo "and exit without creating another job."
@@ -653,6 +847,13 @@ echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-not_set}"
 
 echo "============================================================"
 echo ""
+
+
+# ============================================================
+# MOVE TO PROJECT ROOT
+# ============================================================
+
+cd "$ROOT"
 
 
 # ============================================================
@@ -698,7 +899,7 @@ if [[ "$MODEL_UPDATE_EXIT" -eq 0 ]]; then
 
 
     # ========================================================
-    # CANCEL PRE-SUBMITTED CONTINUATION
+    # CANCEL UNNECESSARY CONTINUATION
     # ========================================================
 
     if [[ -n "$NEXT_JOB_ID" ]]; then
@@ -731,17 +932,7 @@ if [[ "$MODEL_UPDATE_EXIT" -eq 0 ]]; then
                 echo "no recognised terminal STATUS was found."
 
                 echo ""
-
-                if [[ -f "$STATUS" ]]; then
-                    echo "STATUS:"
-                    cat "$STATUS"
-                else
-                    echo "NO STATUS FILE"
-                fi
-
-                echo ""
-
-                echo "The continuation job will remain available"
+                echo "The continuation remains available"
                 echo "for a genuine SLURM TIMEOUT."
 
                 ;;
@@ -774,7 +965,7 @@ echo "Exit code: $MODEL_UPDATE_EXIT"
 
 
 # ============================================================
-# CANCEL PRE-SUBMITTED CONTINUATION
+# CANCEL CONTINUATION ON FAILURE
 # ============================================================
 
 if [[ -n "$NEXT_JOB_ID" ]]; then

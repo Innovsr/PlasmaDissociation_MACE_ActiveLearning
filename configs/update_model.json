@@ -7,15 +7,12 @@
     },
 
     "HPC": {
-        "account": "chmdsh_project",
-        "Runfolder": "HFC236ea_model_2000",
-        "cores": 16,
-        "hours": "2-00:00:00",
-        "memory": 200
+        "machine": "calder",
+        "Runfolder": "HFC236ea_model_2000"
     },
 
     "data_selection": {
-        "validation_path": "/scratch-aire/lgjs798/HFC236ea_model_2000/05_existing_data_validation/validation.extxyz",
+        "validation_path": "/scratch/users/lgjs798/HFC236ea_model_2000/05_existing_data_validation/validation.extxyz",
 
         "holdout_selection_mode": "systematic",
 
@@ -37,7 +34,7 @@
 
         "energy_rmse_target_mev_atom": 100.0,
 
-        "high_error_force_threshold_mev_A": 100.0
+        "high_error_force_threshold_mev_A": 150.0
     },
 
     "mace": {
@@ -88,5 +85,5 @@
         "seed": 42
     },
 
-    "attempt_id": "attempt_003"
+    "attempt_id": "attempt_004"
 }
