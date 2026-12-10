@@ -7,11 +7,7 @@
 #     Aire
 #     Calder
 #
-# The machine is selected ONLY in:
-#
-#     configs/update_model.json
-#
-# Example:
+# The ONLY machine setting required in update_model.json is:
 #
 #     "HPC": {
 #         "machine": "aire",
@@ -25,18 +21,18 @@
 #         "Runfolder": "HFC236ea_model_2000"
 #     }
 #
-# Machine-specific Slurm/module settings are kept HERE,
-# not in update_model.json.
+# All machine-specific HPC settings are defined in this
+# script.
 #
 # ============================================================
 #
-# NORMAL USE:
+# NORMAL:
 #
 #     ./run_model_update.sh
 #
-# WORKER MODE:
+# WORKER:
 #
-#     ./run_model_update.sh --worker
+#     ./run_model_update.sh --worker /absolute/path/update_model.json
 #
 # ============================================================
 #
@@ -46,11 +42,11 @@
 #
 # The continuation has an afterany dependency.
 #
-# When it starts it checks the parent job state.
+# When the continuation starts, it checks the parent job state.
 #
-# ONLY TIMEOUT allows continuation.
+# ONLY TIMEOUT allows the continuation to continue.
 #
-# COMPLETED / CANCELLED / FAILED / OOM / NODE_FAIL / etc.
+# COMPLETED / CANCELLED / FAILED / OOM / NODE_FAIL etc.
 # causes the continuation to exit.
 #
 # ============================================================
@@ -59,11 +55,26 @@ set -euo pipefail
 
 
 # ============================================================
-# BASIC PATHS
+# DETERMINE INITIAL REPOSITORY LOCATION
 # ============================================================
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_PATH="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(dirname "$SCRIPT_PATH")"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+
+
+# ============================================================
+# CONFIGURATION PATH
+#
+# IMPORTANT:
+#
+# The worker receives the ABSOLUTE config path as an argument.
+#
+# We do NOT reconstruct the config path from BASH_SOURCE
+# inside the worker.
+#
+# This prevents Slurm /var/spool/slurm paths from being used.
+# ============================================================
 
 CONFIG="$PROJECT_ROOT/configs/update_model.json"
 
@@ -83,10 +94,17 @@ fi
 
 
 # ============================================================
-# READ MACHINE AND BASIC SETTINGS
+# READ BASIC SETTINGS FROM JSON
 #
-# We use the system Python only for reading JSON.
-# The actual conda environment is loaded afterwards.
+# Only:
+#     machine
+#     Runfolder
+#     attempt_id
+#     conda_env
+#
+# are read here.
+#
+# Slurm settings are defined below in this script.
 # ============================================================
 
 readarray -t CFG < <(
@@ -97,15 +115,22 @@ import sys
 config_file = sys.argv[1]
 
 with open(config_file) as f:
-    c = json.load(f)
+    config = json.load(f)
 
-hpc = c["HPC"]
-env = c.get("environment", {})
+hpc = config["HPC"]
 
 print(hpc["machine"])
 print(hpc["Runfolder"])
-print(c.get("attempt_id", "attempt_001"))
-print(env.get("conda_env", "mace_env"))
+print(config.get("attempt_id", "attempt_001"))
+print(
+    config.get(
+        "environment",
+        {}
+    ).get(
+        "conda_env",
+        "mace_env"
+    )
+)
 PY
 )
 
@@ -117,45 +142,55 @@ ENV_NAME="${CFG[3]}"
 
 
 # ============================================================
-# MACHINE-SPECIFIC HPC SETTINGS
-#
-# KEEP THESE SETTINGS HERE.
-#
-# DO NOT put them in update_model.json.
+# MACHINE-SPECIFIC SETTINGS
 # ============================================================
+
 case "$MACHINE" in
 
     aire)
 
+        ACCOUNT="chmdsh_project"
+
         PARTITION="gpu"
+
         QOS="funded_qos"
+
         GRES="gpu:1"
 
         CORES="16"
+
         HOURS="2-00:00:00"
+
         MEM="200"
 
         SCRATCH_ROOT="/mnt/scratch"
 
-        MODULE_MINIFORGE="miniforge"
+        MINIFORGE_MODULE="miniforge"
 
         ;;
 
 
     calder)
 
+        ACCOUNT="chmdsh_project"
+
         PARTITION="calder-gpu-hopper"
+
         QOS="funded_qos"
+
         GRES="gpu:1"
 
         CORES="16"
+
         HOURS="2-00:00:00"
+
         MEM="200"
 
         SCRATCH_ROOT="/scratch-calder/users"
 
-        MODULE_CALDER="calder/hopper"
-        MODULE_MINIFORGE="miniforge3/26.1.1-3"
+        CALDER_MODULE="calder/hopper"
+
+        MINIFORGE_MODULE="miniforge3/26.1.1-3"
 
         ;;
 
@@ -165,97 +200,47 @@ case "$MACHINE" in
         echo "ERROR: Unknown machine:"
         echo "$MACHINE"
 
+        echo ""
+        echo "Allowed machines:"
+        echo "    aire"
+        echo "    calder"
+
         exit 1
 
         ;;
 
 esac
 
-#case "$MACHINE" in
-#
-#    aire)
-#
-#        PARTITION="gpu"
-#        QOS="funded_qos"
-#        GRES="gpu:1"
-#
-#        CORES="16"
-#        HOURS="2-00:00:00"
-#        MEM="200"
-#
-#        MODULE_MINIFORGE="miniforge"
-#
-#        ;;
-#
-#
-#    calder)
-#
-#        PARTITION="calder-gpu-hopper"
-#        QOS="funded_qos"
-#        GRES="gpu:1"
-#
-#        CORES="16"
-#        HOURS="2-00:00:00"
-#        MEM="200"
-#
-#        MODULE_CALDER="calder/hopper"
-#        MODULE_MINIFORGE="miniforge3/26.1.1-3"
-#
-#        ;;
-#
-#
-#    *)
-#
-#        echo "ERROR: Unknown machine:"
-#        echo "$MACHINE"
-#
-#        echo ""
-#        echo "Valid values are:"
-#        echo "    aire"
-#        echo "    calder"
-#
-#        exit 1
-#
-#        ;;
-#
-#esac
-
 
 # ============================================================
-# LOAD MACHINE-SPECIFIC MODULES
+# LOAD MACHINE MODULES
 # ============================================================
 
 if [[ "$MACHINE" == "aire" ]]; then
 
-    module load "$MODULE_MINIFORGE"
+    module load "$MINIFORGE_MODULE"
 
 elif [[ "$MACHINE" == "calder" ]]; then
 
-    module load "$MODULE_CALDER"
-    module load "$MODULE_MINIFORGE"
+    module load "$CALDER_MODULE"
+
+    module load "$MINIFORGE_MODULE"
 
 fi
 
 
 # ============================================================
-# CHECK CONDA
+# CONDA
 # ============================================================
 
 if ! command -v conda >/dev/null 2>&1; then
 
-    echo "ERROR: Conda is not available."
-
-    echo "Machine:"
-    echo "$MACHINE"
+    echo "ERROR: conda command is not available."
 
     exit 1
 
 fi
 
-
-# ============================================================
-# INITIALISE CONDA
-# ============================================================
 
 CONDA_BASE="$(conda info --base)"
 
@@ -268,11 +253,8 @@ source "$CONDA_BASE/etc/profile.d/conda.sh"
 
 if ! conda env list | awk '{print $1}' | grep -qx "$ENV_NAME"; then
 
-    echo "ERROR: Conda environment '$ENV_NAME' does not exist."
-
-    echo ""
-    echo "Machine:"
-    echo "$MACHINE"
+    echo "ERROR: Conda environment does not exist:"
+    echo "$ENV_NAME"
 
     echo ""
     echo "Available environments:"
@@ -292,17 +274,21 @@ conda activate "$ENV_NAME"
 PYTHON="$(command -v python)"
 
 
-if [[ -z "$PYTHON" ]]; then
+# ============================================================
+# SCRATCH PATH
+# ============================================================
 
-    echo "ERROR: Python was not found."
+SCRATCH="$SCRATCH_ROOT/$USER/$RUNFOLDER/02_model_update/$ATTEMPT"
 
-    exit 1
+SLURM_LOG_DIR="$SCRATCH/slurm_logs"
 
-fi
+STATUS="$SCRATCH/STATUS"
+
+NEXT_JOB_FILE="$SCRATCH/next_job_id.txt"
 
 
 # ============================================================
-# LAUNCHER MODE
+# NORMAL LAUNCHER
 # ============================================================
 
 if [[ "${1:-}" != "--worker" ]]; then
@@ -313,54 +299,86 @@ if [[ "${1:-}" != "--worker" ]]; then
     echo "============================================================"
 
     echo "PROJECT ROOT = $PROJECT_ROOT"
+
     echo "CONFIG       = $CONFIG"
+
     echo ""
 
     echo "Machine      = $MACHINE"
+
     echo "Environment  = $ENV_NAME"
-    echo "Account      = chmdsh_project"
+
+    echo "Account      = $ACCOUNT"
+
     echo "Partition    = $PARTITION"
+
     echo "QOS          = $QOS"
+
     echo "GRES         = $GRES"
+
     echo "CPUs         = $CORES"
+
     echo "Time         = $HOURS"
+
     echo "Memory       = ${MEM}G"
+
+    echo "Scratch      = $SCRATCH_ROOT"
+
     echo "Runfolder    = $RUNFOLDER"
+
     echo "Attempt      = $ATTEMPT"
 
     echo ""
+
     echo "Python       = $PYTHON"
 
+    echo ""
+
     echo "============================================================"
+
     echo ""
 
 
     # ========================================================
-    # SLURM LOG DIRECTORY
+    # CREATE LOG DIRECTORY
     # ========================================================
-
-    #SLURM_LOG_DIR="/mnt/scratch/$USER/$RUNFOLDER/02_model_update/$ATTEMPT/slurm_logs"
-    SLURM_LOG_DIR="$SCRATCH_ROOT/$USER/$RUNFOLDER/02_model_update/$ATTEMPT/slurm_logs"
 
     mkdir -p "$SLURM_LOG_DIR"
 
 
-    echo "SLURM logs   = $SLURM_LOG_DIR"
+    # ========================================================
+    # VERIFY CONFIG AGAIN
+    # ========================================================
 
-    echo ""
-    echo "============================================================"
-    echo ""
+    if [[ ! -f "$CONFIG" ]]; then
+
+        echo "ERROR: Configuration file not found:"
+        echo "$CONFIG"
+
+        exit 1
+
+    fi
 
 
     # ========================================================
-    # SUBMIT FIRST GPU WORKER
+    # SUBMIT WORKER
+    #
+    # IMPORTANT:
+    #
+    # The absolute CONFIG path is passed as a positional
+    # argument.
+    #
+    # Therefore the worker does not depend on:
+    #
+    #     /var/spool/slurm
+    #
     # ========================================================
 
     JOB_ID="$(
         sbatch \
             --parsable \
-            --export=ALL,PROJECT_ROOT="$PROJECT_ROOT",MODEL_UPDATE_SCRATCH="$SCRATCH_ROOT"\
-            --account="chmdsh_project" \
+            --export=ALL,PROJECT_ROOT="$PROJECT_ROOT",MODEL_UPDATE_SCRATCH="$SCRATCH_ROOT" \
+            --account="$ACCOUNT" \
             --partition="$PARTITION" \
             --qos="$QOS" \
             --gres="$GRES" \
@@ -371,27 +389,41 @@ if [[ "${1:-}" != "--worker" ]]; then
             --output="$SLURM_LOG_DIR/model_update_%j.out" \
             --error="$SLURM_LOG_DIR/model_update_%j.err" \
             "$SCRIPT_DIR/run_model_update.sh" \
-            --worker
+            --worker \
+            "$CONFIG"
     )"
 
 
+    echo ""
     echo "============================================================"
     echo "MODEL UPDATE SUBMITTED"
     echo "============================================================"
 
-    echo "Job ID : $JOB_ID"
+    echo "Job ID      : $JOB_ID"
+
+    echo "Config      : $CONFIG"
+
+    echo "Machine     : $MACHINE"
+
+    echo "Partition   : $PARTITION"
+
+    echo "Scratch     : $SCRATCH"
+
     echo ""
 
     echo "Monitor with:"
     echo "    squeue -j $JOB_ID"
+
     echo ""
 
-    echo "SLURM output:"
+    echo "Output:"
     echo "    $SLURM_LOG_DIR/model_update_${JOB_ID}.out"
+
     echo ""
 
-    echo "SLURM error:"
+    echo "Error:"
     echo "    $SLURM_LOG_DIR/model_update_${JOB_ID}.err"
+
     echo ""
 
     echo "============================================================"
@@ -405,39 +437,40 @@ fi
 # WORKER MODE
 # ============================================================
 
-ROOT="${PROJECT_ROOT:?PROJECT_ROOT was not supplied by launcher}"
+# IMPORTANT:
+#
+# Worker arguments:
+#
+#     $1 = --worker
+#     $2 = ABSOLUTE CONFIG PATH
+#
+# Do NOT derive CONFIG from BASH_SOURCE here.
+# ============================================================
 
-SCRIPT_DIR="$ROOT/02_model_update"
+if [[ -z "${2:-}" ]]; then
 
-CONFIG="$ROOT/configs/update_model.json"
+    echo "ERROR: Worker did not receive the configuration path."
+
+    echo ""
+
+    echo "Expected:"
+    echo "    $SCRIPT_DIR/run_model_update.sh --worker /absolute/path/update_model.json"
+
+    exit 1
+
+fi
 
 
-echo ""
-echo "============================================================"
-echo "MODEL UPDATE GPU WORKER"
-echo "============================================================"
-
-echo "Job ID       : ${SLURM_JOB_ID:-UNKNOWN}"
-echo "Node         : $(hostname)"
-echo "Machine      : $MACHINE"
-echo "ROOT         : $ROOT"
-echo "CONFIG       : $CONFIG"
-echo "Environment  : $ENV_NAME"
-echo "Partition    : $PARTITION"
-echo "QOS          : $QOS"
-echo "GPU          : $GRES"
-
-echo "============================================================"
-echo ""
+CONFIG="$2"
 
 
 # ============================================================
-# CHECK REQUIRED FILES
+# VERIFY ABSOLUTE CONFIG PATH
 # ============================================================
 
-if [[ ! -f "$CONFIG" ]]; then
+if [[ "$CONFIG" != /* ]]; then
 
-    echo "ERROR: Configuration file not found:"
+    echo "ERROR: Configuration path is not absolute:"
     echo "$CONFIG"
 
     exit 1
@@ -445,10 +478,15 @@ if [[ ! -f "$CONFIG" ]]; then
 fi
 
 
-if [[ ! -f "$ROOT/model_update.py" ]]; then
+if [[ ! -f "$CONFIG" ]]; then
 
-    echo "ERROR: model_update.py not found:"
-    echo "$ROOT/model_update.py"
+    echo "ERROR: Configuration file not found:"
+    echo "$CONFIG"
+
+    echo ""
+
+    echo "Worker arguments were:"
+    printf '  %q\n' "$@"
 
     exit 1
 
@@ -456,7 +494,168 @@ fi
 
 
 # ============================================================
-# CHECK PYTHON / MACE ENVIRONMENT
+# DETERMINE PROJECT ROOT FROM CONFIG PATH
+#
+# This is now completely independent of the Slurm spool
+# directory.
+#
+# CONFIG:
+#
+# /users/lgjs798/PlasmaDissociation_MACE_ActiveLearning/
+# configs/update_model.json
+#
+# becomes:
+#
+# /users/lgjs798/PlasmaDissociation_MACE_ActiveLearning
+# ============================================================
+
+PROJECT_ROOT="$(cd "$(dirname "$CONFIG")/.." && pwd)"
+
+SCRIPT_DIR="$PROJECT_ROOT/02_model_update"
+
+
+# ============================================================
+# RECHECK CONFIG
+# ============================================================
+
+if [[ ! -f "$PROJECT_ROOT/configs/update_model.json" ]]; then
+
+    echo "ERROR: Repository configuration file not found:"
+    echo "$PROJECT_ROOT/configs/update_model.json"
+
+    exit 1
+
+fi
+
+
+# ============================================================
+# IMPORTANT:
+#
+# The CONFIG passed to the worker is the authoritative path.
+# ============================================================
+
+echo ""
+echo "============================================================"
+echo "MODEL UPDATE GPU WORKER"
+echo "============================================================"
+
+echo "Job ID       : ${SLURM_JOB_ID:-UNKNOWN}"
+
+echo "Node         : $(hostname)"
+
+echo "Machine      : $MACHINE"
+
+echo "Project root : $PROJECT_ROOT"
+
+echo "Config       : $CONFIG"
+
+echo "Environment  : $ENV_NAME"
+
+echo "Partition    : $PARTITION"
+
+echo "QOS          : $QOS"
+
+echo "GPU          : $GRES"
+
+echo "Scratch root : $SCRATCH_ROOT"
+
+echo "Scratch      : $SCRATCH"
+
+echo ""
+
+echo "============================================================"
+
+echo ""
+
+
+# ============================================================
+# CHECK model_update.py
+# ============================================================
+
+if [[ ! -f "$PROJECT_ROOT/model_update.py" ]]; then
+
+    echo "ERROR: model_update.py not found:"
+    echo "$PROJECT_ROOT/model_update.py"
+
+    exit 1
+
+fi
+
+
+# ============================================================
+# CHECK SOURCE MODEL
+#
+# This uses the SAME source_model value as model_update.py.
+# ============================================================
+
+SOURCE_MODEL="$(
+    "$PYTHON" - "$CONFIG" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as f:
+    config = json.load(f)
+
+print(config["source_model"])
+PY
+)"
+
+
+SOURCE_MODEL_DIR="$PROJECT_ROOT/models/$SOURCE_MODEL"
+
+SOURCE_MODEL_FILE="$SOURCE_MODEL_DIR/model.model"
+
+SOURCE_CHECKPOINT_DIR="$SOURCE_MODEL_DIR/checkpoints"
+
+
+echo "Source model : $SOURCE_MODEL"
+
+echo "Model dir    : $SOURCE_MODEL_DIR"
+
+echo ""
+
+
+if [[ ! -d "$SOURCE_MODEL_DIR" ]]; then
+
+    echo "ERROR: Source model directory not found:"
+    echo "$SOURCE_MODEL_DIR"
+
+    exit 1
+
+fi
+
+
+if [[ ! -f "$SOURCE_MODEL_FILE" ]]; then
+
+    echo "ERROR: Source model file not found:"
+    echo "$SOURCE_MODEL_FILE"
+
+    exit 1
+
+fi
+
+
+if [[ ! -d "$SOURCE_CHECKPOINT_DIR" ]]; then
+
+    echo "ERROR: Source checkpoint directory not found:"
+    echo "$SOURCE_CHECKPOINT_DIR"
+
+    exit 1
+
+fi
+
+
+echo "Source model files:"
+ls -lh "$SOURCE_MODEL_DIR"
+
+echo ""
+
+echo "============================================================"
+echo ""
+
+
+# ============================================================
+# ENVIRONMENT CHECK
 # ============================================================
 
 echo "============================================================"
@@ -465,6 +664,7 @@ echo "============================================================"
 
 "$PYTHON" - <<'PY'
 import sys
+
 import torch
 import ase
 import mace
@@ -476,18 +676,27 @@ print("PyTorch      :", torch.__version__)
 print("CUDA         :", torch.cuda.is_available())
 
 if torch.cuda.is_available():
+
     print("CUDA runtime :", torch.version.cuda)
-    print("GPU          :", torch.cuda.get_device_name(0))
+
+    print(
+        "GPU          :",
+        torch.cuda.get_device_name(0)
+    )
+
 else:
-    print("GPU          : None")
+
+    print("GPU          : NONE")
 PY
+
+echo ""
 
 echo "============================================================"
 echo ""
 
 
 # ============================================================
-# CHECK CUDA REQUIREMENT
+# CUDA REQUIREMENT
 # ============================================================
 
 REQUIRE_CUDA="$(
@@ -496,12 +705,17 @@ import json
 import sys
 
 with open(sys.argv[1]) as f:
-    c = json.load(f)
+    config = json.load(f)
 
 print(
     str(
-        c.get("environment", {})
-         .get("require_cuda", True)
+        config.get(
+            "environment",
+            {}
+        ).get(
+            "require_cuda",
+            True
+        )
     ).lower()
 )
 PY
@@ -517,7 +731,7 @@ if [[ "$REQUIRE_CUDA" == "true" ]]; then
 
     if [[ "$CUDA_AVAILABLE" != "True" ]]; then
 
-        echo "ERROR: CUDA is required but is not available."
+        echo "ERROR: CUDA is required but unavailable."
 
         exit 1
 
@@ -527,29 +741,73 @@ fi
 
 
 # ============================================================
-# SCRATCH DIRECTORIES
+# CREATE SCRATCH DIRECTORIES
 # ============================================================
 
-#SCRATCH="/mnt/scratch/$USER/$RUNFOLDER/02_model_update/$ATTEMPT"
-SCRATCH="$SCRATCH_ROOT/$USER/$RUNFOLDER/02_model_update/$ATTEMPT"
-
-STATUS="$SCRATCH/STATUS"
-
-NEXT_JOB_FILE="$SCRATCH/next_job_id.txt"
-
-SLURM_LOG_DIR="$SCRATCH/slurm_logs"
-
 mkdir -p "$SCRATCH"
+
 mkdir -p "$SLURM_LOG_DIR"
 
 
-echo "Scratch      : $SCRATCH"
-echo "SLURM logs   : $SLURM_LOG_DIR"
+# ============================================================
+# SHOW VALIDATION PATH
+# ============================================================
+
+VALIDATION_PATH="$(
+    "$PYTHON" - "$CONFIG" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as f:
+    config = json.load(f)
+
+path = (
+    config
+    .get("data_selection", {})
+    .get("validation_path", "")
+)
+
+print(path)
+PY
+)"
+
+
+echo "Validation path:"
+echo "$VALIDATION_PATH"
+
+echo ""
+
+
+if [[ -n "$VALIDATION_PATH" ]]; then
+
+    if [[ ! -f "$VALIDATION_PATH" ]]; then
+
+        echo "ERROR: Validation dataset not found:"
+        echo "$VALIDATION_PATH"
+
+        exit 1
+
+    fi
+
+    echo "Validation dataset exists."
+
+else
+
+    echo "No explicit validation path in JSON."
+
+    echo "model_update.py will use its fallback."
+
+fi
+
+
+echo ""
+
+echo "============================================================"
 echo ""
 
 
 # ============================================================
-# PARENT JOB INFORMATION
+# PARENT JOB
 # ============================================================
 
 PARENT_JOB_ID="${PARENT_JOB_ID:-}"
@@ -566,13 +824,10 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
     echo "============================================================"
 
     echo "Current job : $SLURM_JOB_ID"
+
     echo "Parent job  : $PARENT_JOB_ID"
+
     echo ""
-
-
-    # ========================================================
-    # FIND PARENT STATE
-    # ========================================================
 
     PARENT_STATE="$(
         sacct \
@@ -588,19 +843,17 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
 
 
     echo "Parent state: ${PARENT_STATE:-UNKNOWN}"
+
     echo ""
 
-
-    # ========================================================
-    # ONLY TIMEOUT ALLOWS CONTINUATION
-    # ========================================================
 
     case "$PARENT_STATE" in
 
         TIMEOUT|TIMEOUT*)
 
-            echo "Parent job timed out."
-            echo "Automatic MACE restart is allowed."
+            echo "Parent job TIMED OUT."
+
+            echo "Continuation is allowed."
 
             ;;
 
@@ -608,7 +861,8 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
         COMPLETED|COMPLETED*)
 
             echo "Parent job completed normally."
-            echo "No restart is required."
+
+            echo "No restart required."
 
             exit 0
 
@@ -618,7 +872,8 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
         CANCELLED|CANCELLED*)
 
             echo "Parent job was cancelled."
-            echo "No restart will be submitted."
+
+            echo "No restart will be performed."
 
             exit 0
 
@@ -627,8 +882,9 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
 
         FAILED|FAILED*)
 
-            echo "Parent job failed."
-            echo "No restart will be submitted."
+            echo "Parent job FAILED."
+
+            echo "No restart will be performed."
 
             exit 0
 
@@ -638,7 +894,8 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
         OUT_OF_MEMORY|OUT_OF_MEMORY*)
 
             echo "Parent job ran out of memory."
-            echo "No restart will be submitted."
+
+            echo "No restart will be performed."
 
             exit 0
 
@@ -648,7 +905,8 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
         NODE_FAIL|NODE_FAIL*)
 
             echo "Parent job failed because of NODE_FAIL."
-            echo "No restart will be submitted."
+
+            echo "No restart will be performed."
 
             exit 0
 
@@ -658,7 +916,8 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
         PREEMPTED|PREEMPTED*)
 
             echo "Parent job was PREEMPTED."
-            echo "No restart will be submitted."
+
+            echo "No restart will be performed."
 
             exit 0
 
@@ -667,8 +926,9 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
 
         DEADLINE|DEADLINE*)
 
-            echo "Parent job reached a deadline."
-            echo "No restart will be submitted."
+            echo "Parent job reached DEADLINE."
+
+            echo "No restart will be performed."
 
             exit 0
 
@@ -677,9 +937,9 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
 
         *)
 
-            echo "WARNING: Parent state could not be safely identified."
-            echo "Parent state = ${PARENT_STATE:-UNKNOWN}"
-            echo "No automatic restart will be submitted."
+            echo "WARNING: Parent state is unknown."
+
+            echo "No automatic restart will be performed."
 
             exit 0
 
@@ -688,22 +948,26 @@ if [[ -n "$PARENT_JOB_ID" ]]; then
     esac
 
 
+    echo ""
+
     echo "============================================================"
+
     echo ""
 
 fi
 
 
 # ============================================================
-# CHECK FOR TERMINAL STATUS
+# CHECK TERMINAL STATUS
 # ============================================================
 
 if [[ -f "$STATUS" ]]; then
 
     STATUS_VALUE="$(tr -d '[:space:]' < "$STATUS")"
 
-    echo "Current model-update STATUS:"
+    echo "Existing STATUS:"
     echo "$STATUS_VALUE"
+
     echo ""
 
     case "$STATUS_VALUE" in
@@ -711,7 +975,6 @@ if [[ -f "$STATUS" ]]; then
         CANDIDATE_READY_FOR_USER_APPROVAL|READY_FOR_MANUAL_REVIEW)
 
             echo "Model update already completed."
-            echo "No further continuation is required."
 
             cat "$STATUS"
 
@@ -722,8 +985,7 @@ if [[ -f "$STATUS" ]]; then
 
         NO_HIGH_ERROR_CONFIGURATIONS)
 
-            echo "No high-error configurations were found."
-            echo "No further continuation is required."
+            echo "No high-error configurations."
 
             cat "$STATUS"
 
@@ -734,8 +996,7 @@ if [[ -f "$STATUS" ]]; then
 
         MODEL_OK_USE_EXISTING)
 
-            echo "Existing model already satisfies the criteria."
-            echo "No further continuation is required."
+            echo "Existing model already satisfies criteria."
 
             cat "$STATUS"
 
@@ -749,7 +1010,7 @@ fi
 
 
 # ============================================================
-# PREPARE AUTOMATIC TIMEOUT CONTINUATION
+# PRE-SUBMIT TIMEOUT CONTINUATION
 # ============================================================
 
 NEXT_JOB_ID=""
@@ -758,37 +1019,22 @@ NEXT_JOB_ID=""
 if [[ "${MACE_AL_RESTART_CHAIN:-1}" == "1" ]]; then
 
     echo "============================================================"
-    echo "PREPARING AUTOMATIC TIMEOUT CONTINUATION"
+    echo "PREPARING TIMEOUT CONTINUATION"
     echo "============================================================"
 
     echo "Current job : $SLURM_JOB_ID"
 
-    if [[ -n "$PARENT_JOB_ID" ]]; then
-
-        echo "Parent job  : $PARENT_JOB_ID"
-        echo "Parent state: TIMEOUT"
-
-    else
-
-        echo "This is the first model-update worker."
-
-    fi
+    echo "Config      : $CONFIG"
 
     echo ""
-    echo "Preparing continuation job."
-    echo ""
 
-
-    # ========================================================
-    # SUBMIT ONE CHILD
-    # ========================================================
 
     NEXT_JOB_ID="$(
         sbatch \
             --parsable \
-            --export=ALL,PROJECT_ROOT="$ROOT",PARENT_JOB_ID="$SLURM_JOB_ID",MODEL_UPDATE_SCRATCH="$SCRATCH_ROOT"\
+            --export=ALL,PROJECT_ROOT="$PROJECT_ROOT",MODEL_UPDATE_SCRATCH="$SCRATCH_ROOT" \
             --dependency="afterany:${SLURM_JOB_ID}" \
-            --account="chmdsh_project" \
+            --account="$ACCOUNT" \
             --partition="$PARTITION" \
             --qos="$QOS" \
             --gres="$GRES" \
@@ -799,7 +1045,8 @@ if [[ "${MACE_AL_RESTART_CHAIN:-1}" == "1" ]]; then
             --output="$SLURM_LOG_DIR/model_update_%j.out" \
             --error="$SLURM_LOG_DIR/model_update_%j.err" \
             "$SCRIPT_DIR/run_model_update.sh" \
-            --worker
+            --worker \
+            "$CONFIG"
     )"
 
 
@@ -807,25 +1054,20 @@ if [[ "${MACE_AL_RESTART_CHAIN:-1}" == "1" ]]; then
 
 
     echo "Current job : $SLURM_JOB_ID"
+
     echo "Next job    : $NEXT_JOB_ID"
+
     echo "Dependency  : afterany:$SLURM_JOB_ID"
-    echo ""
-
-    echo "The next job will ONLY continue if this job"
-    echo "actually reaches SLURM TIMEOUT."
 
     echo ""
-    echo "If this job completes normally, the next job"
-    echo "will start briefly and then exit."
 
-    echo ""
-    echo "If this job is cancelled or fails, the next job"
-    echo "will start briefly, detect the parent state,"
-    echo "and exit without creating another job."
+    echo "The continuation receives the same absolute config:"
+    echo "$CONFIG"
 
     echo ""
 
     echo "============================================================"
+
     echo ""
 
 fi
@@ -845,26 +1087,57 @@ echo ""
 
 echo "CUDA_VISIBLE_DEVICES=${CUDA_VISIBLE_DEVICES:-not_set}"
 
+echo ""
+
 echo "============================================================"
+
 echo ""
 
 
 # ============================================================
-# MOVE TO PROJECT ROOT
+# MOVE TO REPOSITORY
 # ============================================================
 
-cd "$ROOT"
+cd "$PROJECT_ROOT"
 
 
 # ============================================================
 # RUN MODEL UPDATE
 # ============================================================
 
+echo "============================================================"
+echo "STARTING model_update.py"
+echo "============================================================"
+
+echo ""
+
+echo "Python:"
+echo "$PYTHON"
+
+echo ""
+
+echo "Config:"
+echo "$CONFIG"
+
+echo ""
+
+echo "Command:"
+echo "$PYTHON $PROJECT_ROOT/model_update.py --config $CONFIG"
+
+echo ""
+
+echo "============================================================"
+
+echo ""
+
+
 MODEL_UPDATE_EXIT=0
 
 set +e
 
-"$PYTHON" "$ROOT/model_update.py" --config "$CONFIG"
+"$PYTHON" \
+    "$PROJECT_ROOT/model_update.py" \
+    --config "$CONFIG"
 
 MODEL_UPDATE_EXIT=$?
 
@@ -872,14 +1145,15 @@ set -e
 
 
 # ============================================================
-# NORMAL COMPLETION
+# SUCCESS
 # ============================================================
 
 if [[ "$MODEL_UPDATE_EXIT" -eq 0 ]]; then
 
     echo ""
+
     echo "============================================================"
-    echo "MODEL UPDATE SCRIPT FINISHED"
+    echo "MODEL UPDATE FINISHED"
     echo "============================================================"
 
 
@@ -892,6 +1166,7 @@ if [[ "$MODEL_UPDATE_EXIT" -eq 0 ]]; then
         )"
 
         echo ""
+
         echo "STATUS:"
         cat "$STATUS"
 
@@ -899,7 +1174,7 @@ if [[ "$MODEL_UPDATE_EXIT" -eq 0 ]]; then
 
 
     # ========================================================
-    # CANCEL UNNECESSARY CONTINUATION
+    # CANCEL CONTINUATION IF NO MORE WORK IS REQUIRED
     # ========================================================
 
     if [[ -n "$NEXT_JOB_ID" ]]; then
@@ -909,17 +1184,11 @@ if [[ "$MODEL_UPDATE_EXIT" -eq 0 ]]; then
             CANDIDATE_READY_FOR_USER_APPROVAL|READY_FOR_MANUAL_REVIEW|NO_HIGH_ERROR_CONFIGURATIONS|MODEL_OK_USE_EXISTING)
 
                 echo ""
-                echo "============================================================"
-                echo "CANCELLING UNNECESSARY CONTINUATION"
-                echo "============================================================"
 
-                echo "Continuation job: $NEXT_JOB_ID"
+                echo "Cancelling continuation:"
+                echo "$NEXT_JOB_ID"
 
                 scancel "$NEXT_JOB_ID" || true
-
-                echo "Continuation cancelled."
-
-                echo "============================================================"
 
                 ;;
 
@@ -927,13 +1196,10 @@ if [[ "$MODEL_UPDATE_EXIT" -eq 0 ]]; then
             *)
 
                 echo ""
-                echo "WARNING:"
-                echo "model_update.py returned successfully but"
-                echo "no recognised terminal STATUS was found."
 
-                echo ""
-                echo "The continuation remains available"
-                echo "for a genuine SLURM TIMEOUT."
+                echo "No recognised terminal status."
+
+                echo "Continuation remains available for TIMEOUT."
 
                 ;;
 
@@ -943,8 +1209,9 @@ if [[ "$MODEL_UPDATE_EXIT" -eq 0 ]]; then
 
 
     echo ""
+
     echo "============================================================"
-    echo "MODEL UPDATE WORKER FINISHED SUCCESSFULLY"
+    echo "MODEL UPDATE WORKER COMPLETED"
     echo "============================================================"
 
     exit 0
@@ -953,10 +1220,11 @@ fi
 
 
 # ============================================================
-# MODEL UPDATE FAILED
+# FAILURE
 # ============================================================
 
 echo ""
+
 echo "============================================================"
 echo "MODEL UPDATE FAILED"
 echo "============================================================"
@@ -964,17 +1232,11 @@ echo "============================================================"
 echo "Exit code: $MODEL_UPDATE_EXIT"
 
 
-# ============================================================
-# CANCEL CONTINUATION ON FAILURE
-# ============================================================
-
 if [[ -n "$NEXT_JOB_ID" ]]; then
 
     echo ""
-    echo "Cancelling continuation job because"
-    echo "model_update.py failed."
 
-    echo "Continuation job: $NEXT_JOB_ID"
+    echo "Cancelling continuation because model_update.py failed."
 
     scancel "$NEXT_JOB_ID" || true
 
@@ -982,6 +1244,7 @@ fi
 
 
 echo ""
+
 echo "============================================================"
 
 exit "$MODEL_UPDATE_EXIT"

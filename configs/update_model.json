@@ -12,7 +12,7 @@
     },
 
     "data_selection": {
-        "validation_path": "/scratch/users/lgjs798/HFC236ea_model_2000/05_existing_data_validation/validation.extxyz",
+        "validation_path": "/scratch-calder/users/lgjs798/HFC236ea_model_2000/05_existing_data_validation/validation.extxyz",
 
         "holdout_selection_mode": "systematic",
 
