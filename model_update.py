@@ -2416,18 +2416,55 @@ def main():
     )
     print("=" * 70)
 
-    old_training_zip = (
-        model_dir
-        / "training_data.zip"
-    )
+    # --------------------------------------------------------
+    # STEP 7: OLD TRAINING DATA
+    #
+    # Existing models may contain either:
+    #
+    #     train_data.zip
+    #
+    # or:
+    #
+    #     training_data.zip
+    #
+    # The existing model in this project uses:
+    #
+    #     train_data.zip
+    #     valid_data.zip
+    #     test_data.zip
+    #
+    # For model updating, train_data.zip is the original
+    # training dataset and is therefore used here.
+    # --------------------------------------------------------
 
-    if not old_training_zip.exists():
+    old_training_zip_candidates = [
+        model_dir / "train_data.zip",
+        model_dir / "training_data.zip",
+    ]
+
+    old_training_zip = None
+
+    for candidate_zip in old_training_zip_candidates:
+
+        if candidate_zip.exists():
+
+            old_training_zip = candidate_zip
+
+            break
+
+    if old_training_zip is None:
 
         raise SystemExit(
-            "Approved model has no "
-            "training_data.zip:\n"
-            f"{old_training_zip}"
+            "Approved model has no training-data archive.\n"
+            "Expected one of:\n"
+            f"  {model_dir / 'train_data.zip'}\n"
+            f"  {model_dir / 'training_data.zip'}"
         )
+
+    print(
+        f"Old training archive: "
+        f"{old_training_zip}"
+    )
 
     old_training_dir = (
         attempt_dir

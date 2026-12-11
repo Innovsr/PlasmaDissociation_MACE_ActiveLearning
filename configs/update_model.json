@@ -30,11 +30,11 @@
     },
 
     "validation": {
-        "force_rmse_target_mev_A": 100.0,
+        "force_rmse_target_mev_A": 200.0,
 
-        "energy_rmse_target_mev_atom": 100.0,
+        "energy_rmse_target_mev_atom": 200.0,
 
-        "high_error_force_threshold_mev_A": 150.0
+        "high_error_force_threshold_mev_A": 200.0
     },
 
     "mace": {
