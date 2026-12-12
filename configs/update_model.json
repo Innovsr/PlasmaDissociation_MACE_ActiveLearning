@@ -19,10 +19,21 @@
         "validation_trajectories": 2,
 
         "test_trajectories": 1
+
+        "validation_trajectory_ids": [
+            "rep-10",
+            "rep-16"
+        ],
+
+        "test_trajectory_ids": [
+            "rep-35"
+        ]
     },
 
     "training_update": {
         "old_data_percent": 100,
+
+        "old_data_selection_mode": "systematic",
 
         "new_data_percent": 100,
 

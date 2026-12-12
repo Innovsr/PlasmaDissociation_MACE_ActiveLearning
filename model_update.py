@@ -281,14 +281,59 @@ def extract_training(
 # ============================================================
 # TRAJECTORY SELECTION
 # ============================================================
-
 def split_complete_trajectories(
     frames,
     validation_count: int,
     test_count: int,
     mode: str,
     seed=None,
+    fixed_validation=None,
+    fixed_test=None,
 ):
+    """
+    Select complete trajectories for validation and test.
+
+    Fixed trajectory IDs are OPTIONAL.
+
+    Examples
+    --------
+    If:
+
+        validation_count = 3
+
+        fixed_validation = [
+            "rep-10",
+            "rep-16",
+        ]
+
+    then the result will contain:
+
+        rep-10     <- fixed
+        rep-16     <- fixed
+        rep-XX     <- selected automatically
+
+    If:
+
+        validation_count = 3
+
+        fixed_validation = []
+
+    then all 3 validation trajectories are selected automatically.
+
+    The same logic is used for test trajectories.
+
+    IMPORTANT
+    ---------
+    Fixed validation and test trajectories are NEVER allowed to
+    overlap.
+
+    If random selection is required, random_seed must be supplied.
+    This makes the automatically selected trajectories reproducible.
+    """
+
+    # --------------------------------------------------------------
+    # Find all available trajectory IDs
+    # --------------------------------------------------------------
 
     rep_names = sorted(
         {
@@ -299,34 +344,174 @@ def split_complete_trajectories(
     )
 
     if not rep_names:
-
         raise SystemExit(
             "No trajectory/rep information was found."
         )
 
-    total_holdout = (
-        validation_count
-        +
-        test_count
-    )
+    # --------------------------------------------------------------
+    # Validate requested counts
+    # --------------------------------------------------------------
 
-    if (
-        validation_count < 0
-        or
-        test_count < 0
-    ):
-
+    if validation_count < 0:
         raise SystemExit(
-            "validation_trajectories and "
+            "validation_trajectories must be non-negative."
+        )
+
+    if test_count < 0:
+        raise SystemExit(
             "test_trajectories must be non-negative."
         )
 
-    if total_holdout >= len(rep_names):
+    total_holdout = (
+        validation_count
+        + test_count
+    )
 
+    if total_holdout > len(rep_names):
         raise SystemExit(
             f"Requested {total_holdout} held-out trajectories, "
             f"but only {len(rep_names)} trajectories are available."
         )
+
+    # --------------------------------------------------------------
+    # Read optional fixed trajectory lists
+    # --------------------------------------------------------------
+
+    fixed_validation = list(
+        dict.fromkeys(
+            fixed_validation or []
+        )
+    )
+
+    fixed_test = list(
+        dict.fromkeys(
+            fixed_test or []
+        )
+    )
+
+    # --------------------------------------------------------------
+    # Check fixed validation count
+    # --------------------------------------------------------------
+
+    if len(fixed_validation) > validation_count:
+
+        raise SystemExit(
+            "\nERROR: Too many fixed validation trajectories.\n\n"
+            f"validation_trajectories = "
+            f"{validation_count}\n"
+            f"validation_trajectory_ids = "
+            f"{fixed_validation}\n\n"
+            "The number of fixed validation IDs cannot be "
+            "greater than validation_trajectories."
+        )
+
+    # --------------------------------------------------------------
+    # Check fixed test count
+    # --------------------------------------------------------------
+
+    if len(fixed_test) > test_count:
+
+        raise SystemExit(
+            "\nERROR: Too many fixed test trajectories.\n\n"
+            f"test_trajectories = "
+            f"{test_count}\n"
+            f"test_trajectory_ids = "
+            f"{fixed_test}\n\n"
+            "The number of fixed test IDs cannot be "
+            "greater than test_trajectories."
+        )
+
+    # --------------------------------------------------------------
+    # Check that fixed validation trajectories exist
+    # --------------------------------------------------------------
+
+    available = set(rep_names)
+
+    missing_validation = [
+        rep
+        for rep in fixed_validation
+        if rep not in available
+    ]
+
+    if missing_validation:
+
+        raise SystemExit(
+            "\nERROR: Fixed validation trajectory/trajectories "
+            "were not found.\n\n"
+            "Missing:\n"
+            +
+            "\n".join(
+                f"  {rep}"
+                for rep in missing_validation
+            )
+            +
+            "\n\nAvailable trajectories are:\n"
+            +
+            "\n".join(
+                f"  {rep}"
+                for rep in rep_names
+            )
+        )
+
+    # --------------------------------------------------------------
+    # Check that fixed test trajectories exist
+    # --------------------------------------------------------------
+
+    missing_test = [
+        rep
+        for rep in fixed_test
+        if rep not in available
+    ]
+
+    if missing_test:
+
+        raise SystemExit(
+            "\nERROR: Fixed test trajectory/trajectories "
+            "were not found.\n\n"
+            "Missing:\n"
+            +
+            "\n".join(
+                f"  {rep}"
+                for rep in missing_test
+            )
+            +
+            "\n\nAvailable trajectories are:\n"
+            +
+            "\n".join(
+                f"  {rep}"
+                for rep in rep_names
+            )
+        )
+
+    # --------------------------------------------------------------
+    # Check validation/test overlap
+    # --------------------------------------------------------------
+
+    overlap = (
+        set(fixed_validation)
+        &
+        set(fixed_test)
+    )
+
+    if overlap:
+
+        raise SystemExit(
+            "\nERROR: The same trajectory cannot be "
+            "both validation and test.\n\n"
+            "Overlapping trajectory IDs:\n"
+            +
+            "\n".join(
+                f"  {rep}"
+                for rep in sorted(
+                    overlap,
+                    key=trajectory_sort_key,
+                )
+            )
+        )
+
+    # --------------------------------------------------------------
+    # If nothing is held out
+    # --------------------------------------------------------------
 
     if total_holdout == 0:
 
@@ -336,114 +521,454 @@ def split_complete_trajectories(
             rep_names,
         )
 
+    # --------------------------------------------------------------
+    # Determine whether random selection is required
+    # --------------------------------------------------------------
+
+    random_selection_required = (
+        len(fixed_validation)
+        < validation_count
+        or
+        len(fixed_test)
+        < test_count
+    )
+
     if mode == "random":
 
-        if seed is None:
+        if (
+            random_selection_required
+            and
+            seed is None
+        ):
 
             raise SystemExit(
-                "random_seed is required when "
-                "holdout_selection_mode='random'."
+                "\nERROR: random_seed is required because "
+                "some validation/test trajectories will be "
+                "selected randomly.\n\n"
+                "Add for example:\n\n"
+                '    "random_seed": 42\n'
             )
 
-        rng = random.Random(
-            seed
-        )
-
-        selected = rng.sample(
-            rep_names,
-            total_holdout,
-        )
+        rng = random.Random(seed)
 
     elif mode == "systematic":
 
-        selected_positions = []
-
-        n = len(rep_names)
-
-        for i in range(
-            1,
-            total_holdout + 1,
-        ):
-
-            position = (
-                round(
-                    i
-                    * n
-                    / (
-                        total_holdout
-                        + 1
-                    )
-                )
-                - 1
-            )
-
-            position = max(
-                0,
-                min(
-                    position,
-                    n - 1,
-                ),
-            )
-
-            if (
-                position
-                not in selected_positions
-            ):
-
-                selected_positions.append(
-                    position
-                )
-
-        for position in range(n):
-
-            if (
-                len(selected_positions)
-                >= total_holdout
-            ):
-
-                break
-
-            if (
-                position
-                not in selected_positions
-            ):
-
-                selected_positions.append(
-                    position
-                )
-
-        selected_positions = sorted(
-            selected_positions[
-                :total_holdout
-            ]
-        )
-
-        selected = [
-            rep_names[position]
-            for position
-            in selected_positions
-        ]
+        rng = None
 
     else:
 
         raise SystemExit(
-            "holdout_selection_mode must be "
+            "\nERROR: holdout_selection_mode must be "
             "'systematic' or 'random'."
         )
 
-    validation_reps = selected[
-        :validation_count
+    # --------------------------------------------------------------
+    # Start with the user-specified fixed trajectories
+    # --------------------------------------------------------------
+
+    validation_reps = list(
+        fixed_validation
+    )
+
+    test_reps = list(
+        fixed_test
+    )
+
+    # --------------------------------------------------------------
+    # Remaining trajectories
+    #
+    # Fixed validation and fixed test trajectories are removed.
+    # They can therefore never accidentally be selected again.
+    # --------------------------------------------------------------
+
+    remaining = [
+        rep
+        for rep in rep_names
+        if rep not in validation_reps
+        and rep not in test_reps
     ]
 
-    test_reps = selected[
-        validation_count:
-    ]
+    # --------------------------------------------------------------
+    # Number of validation trajectories still required
+    # --------------------------------------------------------------
+
+    validation_needed = (
+        validation_count
+        -
+        len(validation_reps)
+    )
+
+    # --------------------------------------------------------------
+    # Fill remaining validation slots
+    # --------------------------------------------------------------
+
+    if validation_needed > 0:
+
+        if validation_needed > len(remaining):
+
+            raise SystemExit(
+                "\nERROR: Not enough trajectories remain "
+                "to fill the validation slots.\n\n"
+                f"Validation required: "
+                f"{validation_needed}\n"
+                f"Available: "
+                f"{len(remaining)}"
+            )
+
+        if mode == "random":
+
+            selected_validation = rng.sample(
+                remaining,
+                validation_needed,
+            )
+
+        else:
+
+            # Deterministic systematic selection.
+            n = len(remaining)
+
+            positions = []
+
+            for i in range(
+                1,
+                validation_needed + 1,
+            ):
+
+                position = round(
+                    i
+                    * n
+                    /
+                    (
+                        validation_needed
+                        + 1
+                    )
+                ) - 1
+
+                position = max(
+                    0,
+                    min(
+                        position,
+                        n - 1,
+                    ),
+                )
+
+                if position not in positions:
+
+                    positions.append(
+                        position
+                    )
+
+            # Fill any missing positions.
+            for position in range(n):
+
+                if (
+                    len(positions)
+                    >= validation_needed
+                ):
+                    break
+
+                if position not in positions:
+
+                    positions.append(
+                        position
+                    )
+
+            positions = sorted(
+                positions[
+                    :validation_needed
+                ]
+            )
+
+            selected_validation = [
+                remaining[position]
+                for position in positions
+            ]
+
+        validation_reps.extend(
+            selected_validation
+        )
+
+        selected_set = set(
+            selected_validation
+        )
+
+        remaining = [
+            rep
+            for rep in remaining
+            if rep not in selected_set
+        ]
+
+    # --------------------------------------------------------------
+    # Number of test trajectories still required
+    # --------------------------------------------------------------
+
+    test_needed = (
+        test_count
+        -
+        len(test_reps)
+    )
+
+    # --------------------------------------------------------------
+    # Fill remaining test slots
+    # --------------------------------------------------------------
+
+    if test_needed > 0:
+
+        if test_needed > len(remaining):
+
+            raise SystemExit(
+                "\nERROR: Not enough trajectories remain "
+                "to fill the test slots.\n\n"
+                f"Test required: "
+                f"{test_needed}\n"
+                f"Available: "
+                f"{len(remaining)}"
+            )
+
+        if mode == "random":
+
+            selected_test = rng.sample(
+                remaining,
+                test_needed,
+            )
+
+        else:
+
+            selected_test = remaining[
+                :test_needed
+            ]
+
+        test_reps.extend(
+            selected_test
+        )
+
+    # --------------------------------------------------------------
+    # Final validation checks
+    # --------------------------------------------------------------
+
+    if len(validation_reps) != validation_count:
+
+        raise SystemExit(
+            "\nERROR: Internal trajectory-selection error.\n\n"
+            f"Expected {validation_count} validation trajectories.\n"
+            f"Selected {len(validation_reps)}:\n"
+            +
+            "\n".join(
+                f"  {rep}"
+                for rep in validation_reps
+            )
+        )
+
+    if len(test_reps) != test_count:
+
+        raise SystemExit(
+            "\nERROR: Internal trajectory-selection error.\n\n"
+            f"Expected {test_count} test trajectories.\n"
+            f"Selected {len(test_reps)}:\n"
+            +
+            "\n".join(
+                f"  {rep}"
+                for rep in test_reps
+            )
+        )
+
+    # --------------------------------------------------------------
+    # Final overlap check
+    # --------------------------------------------------------------
+
+    overlap = (
+        set(validation_reps)
+        &
+        set(test_reps)
+    )
+
+    if overlap:
+
+        raise SystemExit(
+            "\nERROR: Validation/test trajectory overlap "
+            "was detected.\n\n"
+            +
+            "\n".join(
+                f"  {rep}"
+                for rep in sorted(
+                    overlap,
+                    key=trajectory_sort_key,
+                )
+            )
+        )
+
+    # --------------------------------------------------------------
+    # Return
+    # --------------------------------------------------------------
 
     return (
         validation_reps,
         test_reps,
         rep_names,
     )
+
+#def split_complete_trajectories(
+#    frames,
+#    validation_count: int,
+#    test_count: int,
+#    mode: str,
+#    seed=None,
+#):
+#
+#    rep_names = sorted(
+#        {
+#            get_rep(frame)
+#            for frame in frames
+#        },
+#        key=trajectory_sort_key,
+#    )
+#
+#    if not rep_names:
+#
+#        raise SystemExit(
+#            "No trajectory/rep information was found."
+#        )
+#
+#    total_holdout = (
+#        validation_count
+#        +
+#        test_count
+#    )
+#
+#    if (
+#        validation_count < 0
+#        or
+#        test_count < 0
+#    ):
+#
+#        raise SystemExit(
+#            "validation_trajectories and "
+#            "test_trajectories must be non-negative."
+#        )
+#
+#    if total_holdout >= len(rep_names):
+#
+#        raise SystemExit(
+#            f"Requested {total_holdout} held-out trajectories, "
+#            f"but only {len(rep_names)} trajectories are available."
+#        )
+#
+#    if total_holdout == 0:
+#
+#        return (
+#            [],
+#            [],
+#            rep_names,
+#        )
+#
+#    if mode == "random":
+#
+#        if seed is None:
+#
+#            raise SystemExit(
+#                "random_seed is required when "
+#                "holdout_selection_mode='random'."
+#            )
+#
+#        rng = random.Random(
+#            seed
+#        )
+#
+#        selected = rng.sample(
+#            rep_names,
+#            total_holdout,
+#        )
+#
+#    elif mode == "systematic":
+#
+#        selected_positions = []
+#
+#        n = len(rep_names)
+#
+#        for i in range(
+#            1,
+#            total_holdout + 1,
+#        ):
+#
+#            position = (
+#                round(
+#                    i
+#                    * n
+#                    / (
+#                        total_holdout
+#                        + 1
+#                    )
+#                )
+#                - 1
+#            )
+#
+#            position = max(
+#                0,
+#                min(
+#                    position,
+#                    n - 1,
+#                ),
+#            )
+#
+#            if (
+#                position
+#                not in selected_positions
+#            ):
+#
+#                selected_positions.append(
+#                    position
+#                )
+#
+#        for position in range(n):
+#
+#            if (
+#                len(selected_positions)
+#                >= total_holdout
+#            ):
+#
+#                break
+#
+#            if (
+#                position
+#                not in selected_positions
+#            ):
+#
+#                selected_positions.append(
+#                    position
+#                )
+#
+#        selected_positions = sorted(
+#            selected_positions[
+#                :total_holdout
+#            ]
+#        )
+#
+#        selected = [
+#            rep_names[position]
+#            for position
+#            in selected_positions
+#        ]
+#
+#    else:
+#
+#        raise SystemExit(
+#            "holdout_selection_mode must be "
+#            "'systematic' or 'random'."
+#        )
+#
+#    validation_reps = selected[
+#        :validation_count
+#    ]
+#
+#    test_reps = selected[
+#        validation_count:
+#    ]
+#
+#    return (
+#        validation_reps,
+#        test_reps,
+#        rep_names,
+#    )
 
 
 def write_trajectory_list(
@@ -1880,13 +2405,20 @@ def main():
             1,
         )
     )
-
-    selection_seed = (
-        data_selection.get(
-            "random_seed"
-        )
+    selection_seed = data_selection.get(
+    	"random_seed"
     )
-
+ 
+    fixed_validation = data_selection.get(
+        "validation_trajectory_ids",
+        [],
+    )
+    
+    fixed_test = data_selection.get(
+        "test_trajectory_ids",
+        [],
+    )
+    
     (
         validation_reps,
         test_reps,
@@ -1897,7 +2429,27 @@ def main():
         test_count=test_count,
         mode=holdout_mode,
         seed=selection_seed,
+        fixed_validation=fixed_validation,
+        fixed_test=fixed_test,
     )
+
+    #selection_seed = (
+    #    data_selection.get(
+    #        "random_seed"
+    #    )
+    #)
+
+    #(
+    #    validation_reps,
+    #    test_reps,
+    #    all_reps,
+    #) = split_complete_trajectories(
+    #    frames=all_frames,
+    #    validation_count=validation_count,
+    #    test_count=test_count,
+    #    mode=holdout_mode,
+    #    seed=selection_seed,
+    #)
 
     print()
     print(

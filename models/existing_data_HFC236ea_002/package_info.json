@@ -1,0 +1,17 @@
+{
+    "source_model": "existing_data_HFC236ea_001",
+    "source_checkpoint": "existing_data_HFC236ea_run-42_epoch-4.pt",
+    "source_epoch": 4,
+    "candidate": "existing_data_HFC236ea_001_candidate_attempt_004",
+    "status": "READY_FOR_MANUAL_REVIEW",
+    "promotion_criteria_met": false,
+    "model_directory": "/scratch-calder/users/lgjs798/HFC236ea_model_2000/02_model_update/attempt_004/model",
+    "results_directory": "/scratch-calder/users/lgjs798/HFC236ea_model_2000/02_model_update/attempt_004/results",
+    "model_file": "model.model",
+    "configuration": "update_model.json",
+    "training_data": "training_data.zip",
+    "validation_data": "validation_data.zip",
+    "test_data": "test_data.zip",
+    "checkpoints": "checkpoints/",
+    "logs": "logs/"
+}

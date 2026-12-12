@@ -39,7 +39,7 @@ CONFIG="$(
 # ============================================================
 
 MACHINE="$(
-    python - "$CONFIG" <<'PY'
+    python3 - "$CONFIG" <<'PY'
 import json
 import sys
 
@@ -83,36 +83,63 @@ echo "============================================================"
 
 
 # ============================================================
-# LOAD PYTHON ENVIRONMENT
+# SELECT PYTHON ENVIRONMENT
 # ============================================================
 
 if [[ "$MACHINE" == "calder" ]]; then
 
-    module load calder/cpu
-    module load miniforge3/26.1.1-3
+    # --------------------------------------------------------
+    # CALDER
+    #
+    # Do NOT load:
+    #
+    #     calder/cpu
+    #     miniforge3/26.1.1-3
+    #
+    # The Calder modulefile used by the old version of this
+    # script is not available.
+    #
+    # Use the existing mace_env directly.
+    # --------------------------------------------------------
+
+    PYTHON="$HOME/.conda/envs/mace_env/bin/python"
 
 elif [[ "$MACHINE" == "aire" ]]; then
 
+    # --------------------------------------------------------
+    # AIRE
+    # --------------------------------------------------------
+
     module load miniforge
+
+    # Initialise conda
+
+    if ! command -v conda >/dev/null 2>&1; then
+
+        echo "ERROR: conda command is unavailable on Aire."
+
+        exit 1
+
+    fi
+
+    CONDA_BASE="$(
+        conda info --base
+    )"
+
+    source \
+        "$CONDA_BASE/etc/profile.d/conda.sh"
+
+    conda activate plasma
+
+    PYTHON="$(which python)"
 
 else
 
     echo "ERROR: Unknown machine: $MACHINE"
 
-    exit 1
-
-fi
-
-
-# ============================================================
-# CHECK CONDA
-# ============================================================
-
-if ! command -v conda >/dev/null 2>&1; then
-
-    echo "ERROR: conda command is unavailable."
-
-    echo "Machine: $MACHINE"
+    echo "Machine must be either:"
+    echo "  calder"
+    echo "  aire"
 
     exit 1
 
@@ -120,23 +147,28 @@ fi
 
 
 # ============================================================
-# INITIALISE CONDA
+# CHECK PYTHON
 # ============================================================
 
-CONDA_BASE="$(
-    conda info --base
-)"
+if [[ ! -x "$PYTHON" ]]; then
 
+    echo ""
+    echo "ERROR: Python executable was not found:"
+    echo "$PYTHON"
+    echo ""
 
-source \
-    "$CONDA_BASE/etc/profile.d/conda.sh"
+    if [[ "$MACHINE" == "calder" ]]; then
 
+        echo "Check that the mace_env environment exists:"
+        echo ""
+        echo "  ls -l \$HOME/.conda/envs/mace_env/bin/python"
+        echo ""
 
-# ============================================================
-# ACTIVATE ENVIRONMENT
-# ============================================================
+    fi
 
-conda activate plasma
+    exit 1
+
+fi
 
 
 # ============================================================
@@ -153,27 +185,50 @@ echo "$MACHINE"
 
 echo ""
 
-echo "Conda environment:"
-echo "$CONDA_DEFAULT_ENV"
-
-echo ""
-
 echo "Python:"
-which python
-
-python --version
+echo "$PYTHON"
 
 echo ""
 
-python - <<'PY'
-import numpy
-import ase
+"$PYTHON" --version
 
-print("NumPy:")
-print(numpy.__version__)
+echo ""
 
-print("ASE:")
-print(ase.__version__)
+"$PYTHON" - <<'PY'
+import sys
+
+print("Python executable:")
+print(sys.executable)
+
+try:
+    import numpy
+
+    print("")
+    print("NumPy:")
+    print(numpy.__version__)
+
+except Exception as e:
+
+    print("")
+    print("ERROR: NumPy could not be imported.")
+    print(e)
+    raise SystemExit(1)
+
+
+try:
+    import ase
+
+    print("")
+    print("ASE:")
+    print(ase.__version__)
+
+except Exception as e:
+
+    print("")
+    print("ERROR: ASE could not be imported.")
+    print(e)
+    raise SystemExit(1)
+
 PY
 
 echo "============================================================"
@@ -188,7 +243,7 @@ echo "============================================================"
 echo "CREATING VALIDATION DATASET"
 echo "============================================================"
 
-python "$SCRIPT_DIR/create_validation_set.py" \
+"$PYTHON" "$SCRIPT_DIR/create_validation_set.py" \
     --config "$CONFIG"
 
 
@@ -200,6 +255,16 @@ echo ""
 echo "============================================================"
 echo "VALIDATION DATASET CREATION FINISHED"
 echo "============================================================"
+
+echo "Machine:"
+echo "$MACHINE"
+
+echo ""
+
+echo "Python:"
+echo "$PYTHON"
+
+echo ""
 
 echo "Config:"
 echo "$CONFIG"

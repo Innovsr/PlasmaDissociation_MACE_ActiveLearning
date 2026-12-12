@@ -1,0 +1,30 @@
+{
+    "model_id": "MANUAL_RENAME_REQUIRED",
+    "source_model": "existing_data_HFC236ea_001",
+    "source_checkpoint": "existing_data_HFC236ea_run-42_epoch-4.pt",
+    "source_epoch": 4,
+    "candidate": "existing_data_HFC236ea_001_candidate_attempt_004",
+    "workflow": "active_learning",
+    "status": "READY_FOR_MANUAL_REVIEW",
+    "promotion_criteria_met": false,
+    "files": {
+        "model": "model.model",
+        "training_data": "training_data.zip",
+        "validation_data": "validation_data.zip",
+        "test_data": "test_data.zip",
+        "checkpoints": "checkpoints/",
+        "logs": "logs/",
+        "configuration": "update_model.json",
+        "results": "../results/"
+    },
+    "performance": {
+        "source_validation_force_rmse_mev_A": 1273.0963875925115,
+        "source_validation_energy_rmse_mev_atom": 181.03800657299928,
+        "candidate_validation_force_rmse_mev_A": 534.576357666087,
+        "candidate_validation_energy_rmse_mev_atom": 71.77527413084051,
+        "source_test_force_rmse_mev_A": 342.28636522321557,
+        "source_test_energy_rmse_mev_atom": 143.27055871763588,
+        "candidate_test_force_rmse_mev_A": 209.64925457801513,
+        "candidate_test_energy_rmse_mev_atom": 93.32338990747327
+    }
+}
