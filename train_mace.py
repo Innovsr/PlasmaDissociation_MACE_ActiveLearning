@@ -192,11 +192,32 @@ def main():
     )
     print("-" * 70)
     print()
-
-    subprocess.run(
+    result = subprocess.run(
         command,
         check=True
     )
+    
+    print()
+    print("=" * 70)
+    print("MACE TRAINING FINISHED")
+    print("=" * 70)
+    print(
+        "MACE completed successfully."
+    )
+    print(
+        f"Work directory: {work}"
+    )
+    print(
+        f"Checkpoint directory: "
+        f"{checkpoints}"
+    )
+    print("=" * 70)
+
+#    subprocess.run(
+#        command,
+#        check=True
+#    )
+    
 
 
 if __name__ == "__main__":

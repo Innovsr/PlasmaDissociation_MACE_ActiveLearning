@@ -162,6 +162,163 @@ def latest_model(
 
     return model_dir
 
+#def find_source_checkpoint(
+#    model_dir: Path,
+#):
+#    """
+#    Find the checkpoint that MACE identifies as the best checkpoint.
+#
+#    IMPORTANT
+#    ---------
+#    All checkpoints are retained because they are required for
+#    restart/recovery.
+#
+#    This function must NOT simply select the highest epoch.
+#
+#    The preferred mechanism is to use MACE's checkpoint metadata/
+#    naming to identify the best checkpoint.
+#
+#    If a single unambiguous best checkpoint cannot be identified,
+#    stop rather than silently selecting the wrong checkpoint.
+#    """
+#
+#    checkpoint_dir = (
+#        model_dir
+#        / "checkpoints"
+#    )
+#
+#    if not checkpoint_dir.exists():
+#
+#        raise SystemExit(
+#            "Source model has no checkpoint directory:\n"
+#            f"{checkpoint_dir}"
+#        )
+#
+#    checkpoint_files = sorted(
+#        checkpoint_dir.glob("*.pt")
+#    )
+#
+#    if not checkpoint_files:
+#
+#        raise SystemExit(
+#            "No MACE checkpoint (*.pt) found in:\n"
+#            f"{checkpoint_dir}"
+#        )
+#
+#    # ------------------------------------------------------------
+#    # First look for an explicitly named "best" checkpoint.
+#    #
+#    # We do NOT assume that the largest epoch is the best epoch.
+#    # ------------------------------------------------------------
+#
+#    best_candidates = [
+#        path
+#        for path in checkpoint_files
+#        if "best" in path.name.lower()
+#    ]
+#
+#    if len(best_candidates) == 1:
+#
+#        checkpoint = best_candidates[0]
+#
+#    elif len(best_candidates) > 1:
+#
+#        # If MACE has produced more than one file containing
+#        # "best", do not guess which one is correct.
+#        names = "\n".join(
+#            f"  {path.name}"
+#            for path in best_candidates
+#        )
+#
+#        raise SystemExit(
+#            "More than one possible BEST MACE checkpoint "
+#            "was found:\n"
+#            f"{names}\n\n"
+#            "The workflow will not guess which checkpoint "
+#            "should be used."
+#        )
+#
+#    else:
+#
+#        # --------------------------------------------------------
+#        # IMPORTANT:
+#        #
+#        # No explicitly named best checkpoint was found.
+#        #
+#        # We deliberately DO NOT use:
+#        #
+#        #     numbered[-1]
+#        #
+#        # because that would select the highest epoch rather
+#        # than MACE's best model.
+#        # --------------------------------------------------------
+#
+#        raise SystemExit(
+#            "Could not identify MACE's best checkpoint in:\n"
+#            f"{checkpoint_dir}\n\n"
+#            "Available checkpoints are:\n"
+#            +
+#            "\n".join(
+#                f"  {path.name}"
+#                for path in checkpoint_files
+#            )
+#            +
+#            "\n\n"
+#            "The workflow will not automatically select the "
+#            "highest epoch because the highest epoch is not "
+#            "necessarily MACE's best checkpoint."
+#        )
+#
+#    # ------------------------------------------------------------
+#    # Extract epoch number only for reporting.
+#    # ------------------------------------------------------------
+#
+#    match = re.search(
+#        r"epoch[-_]?(\d+)",
+#        checkpoint.name,
+#        flags=re.IGNORECASE,
+#    )
+#
+#    if match:
+#
+#        epoch = int(
+#            match.group(1)
+#        )
+#
+#    else:
+#
+#        epoch = None
+#
+#    print()
+#    print("=" * 70)
+#    print(
+#        "MACE BEST SOURCE CHECKPOINT"
+#    )
+#    print("=" * 70)
+#
+#    print(
+#        f"Checkpoint : {checkpoint}"
+#    )
+#
+#    if epoch is not None:
+#
+#        print(
+#            f"Epoch      : {epoch}"
+#        )
+#
+#    print(
+#        "Selection  : MACE best checkpoint"
+#    )
+#
+#    print(
+#        "All other checkpoints are retained "
+#        "for restart/recovery."
+#    )
+#
+#    print("=" * 70)
+#    print()
+#
+#    return checkpoint, epoch
 
 def find_source_checkpoint(
     model_dir: Path,
