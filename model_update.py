@@ -323,6 +323,16 @@ def latest_model(
 def find_source_checkpoint(
     model_dir: Path,
 ):
+    """
+    Find the single MACE checkpoint stored with the source model.
+
+    The source model package is expected to contain the checkpoint
+    corresponding to model.model. We do not calculate the best epoch
+    and we do not select the highest epoch.
+
+    If more than one .pt checkpoint is present, the workflow stops
+    rather than guessing which one should be used.
+    """
 
     checkpoint_dir = (
         model_dir
@@ -347,92 +357,127 @@ def find_source_checkpoint(
             f"{checkpoint_dir}"
         )
 
-    def epoch_number(path):
+    if len(checkpoint_files) > 1:
 
-        match = re.search(
-            r"epoch[-_]?(\d+)",
-            path.name,
-            flags=re.IGNORECASE,
+        names = "\n".join(
+            f"  {path.name}"
+            for path in checkpoint_files
         )
-
-        return (
-            int(match.group(1))
-            if match
-            else -1
-        )
-
-    numbered = [
-        (
-            epoch_number(path),
-            path,
-        )
-        for path in checkpoint_files
-    ]
-
-    numbered.sort(
-        key=lambda item: (
-            item[0],
-            item[1].stat().st_mtime,
-        )
-    )
-
-    epoch, checkpoint = numbered[-1]
-
-    if epoch < 0:
 
         raise SystemExit(
-            "Could not determine epoch from source checkpoint "
-            f"filename: {checkpoint.name}"
+            "More than one MACE checkpoint was found in the "
+            "source model checkpoint directory.\n\n"
+            f"{names}\n\n"
+            "The workflow will NOT select the highest epoch. "
+            "Keep the checkpoint corresponding to model.model "
+            "in this source model package."
         )
 
-    return checkpoint, epoch
+    checkpoint = checkpoint_files[0]
 
+    match = re.search(
+        r"epoch[-_]?(\d+)",
+        checkpoint.name,
+        flags=re.IGNORECASE,
+    )
+
+    epoch = (
+        int(match.group(1))
+        if match
+        else None
+    )
+
+    print()
+    print("=" * 70)
+    print("MACE SOURCE CHECKPOINT")
+    print("=" * 70)
+    print(f"Checkpoint : {checkpoint}")
+
+    if epoch is not None:
+        print(f"Epoch      : {epoch}")
+
+    print("Selection  : only available .pt checkpoint")
+    print("=" * 70)
+    print()
+
+    return checkpoint, epoch
 
 def extract_training(
     zip_path: Path,
     output_dir: Path,
 ) -> Path:
+    """
+    Extract the largest XYZ/EXTXYZ member from a training archive.
+    """
+
+    zip_path = Path(zip_path)
+    output_dir = Path(output_dir)
+
+    if not zip_path.exists():
+        raise SystemExit(
+            "Training archive does not exist:\n"
+            f"{zip_path}"
+        )
+
+    if not zipfile.is_zipfile(zip_path):
+        raise SystemExit(
+            "Training archive is not a valid ZIP file:\n"
+            f"{zip_path}"
+        )
 
     output_dir.mkdir(
         parents=True,
         exist_ok=True,
     )
 
-    with zipfile.ZipFile(
-        zip_path
-    ) as archive:
+    try:
+        with zipfile.ZipFile(zip_path) as archive:
+            members = [
+                info
+                for info in archive.infolist()
+                if (
+                    not info.is_dir()
+                    and (
+                        info.filename.lower().endswith(".xyz")
+                        or
+                        info.filename.lower().endswith(".extxyz")
+                    )
+                )
+            ]
 
-        members = [
-            name
-            for name in archive.namelist()
-            if (
-                name.endswith(".xyz")
-                or
-                name.endswith(".extxyz")
+            if not members:
+                raise SystemExit(
+                    "Training archive contains no XYZ/EXTXYZ dataset:\n"
+                    f"{zip_path}"
+                )
+
+            member = max(
+                members,
+                key=lambda info: info.file_size,
             )
-        ]
 
-        if not members:
-
-            raise SystemExit(
-                "Training archive contains no XYZ/EXTXYZ dataset."
+            archive.extract(
+                member,
+                output_dir,
             )
 
-        member = max(
-            members,
-            key=lambda name:
-                archive.getinfo(name).file_size,
+            extracted = output_dir / member.filename
+
+    except zipfile.BadZipFile as exc:
+        raise SystemExit(
+            "Training archive could not be read as a ZIP file:\n"
+            f"{zip_path}\n"
+            f"ZIP error: {exc}"
         )
 
-        archive.extract(
-            member,
-            output_dir,
+    if not extracted.exists():
+        raise SystemExit(
+            "Training dataset was not extracted successfully.\n"
+            f"Archive: {zip_path}\n"
+            f"Expected extracted file: {extracted}"
         )
 
-        return (
-            output_dir
-            / member
-        )
+    return extracted
 
 
 # ============================================================
@@ -3268,6 +3313,14 @@ def main():
     )
 
     selection_report = {
+        "training_mode":
+            training_mode,
+
+        "source_checkpoint":
+            source_checkpoint.name
+            if training_mode == "restart"
+            else None,
+
         "old_data_percent":
             old_percent,
 
@@ -3330,9 +3383,39 @@ def main():
         exist_ok=True,
     )
 
-    source_checkpoint_dir = (
-        model_dir
-        / "checkpoints"
+    training_mode = str(
+        config.get(
+            "training_mode",
+            config.get(
+                "mace",
+                {},
+            ).get(
+                "training_mode",
+                "restart",
+            ),
+        )
+    ).strip().lower()
+
+    if training_mode not in {
+        "restart",
+        "scratch",
+    }:
+        raise SystemExit(
+            "training_mode must be either 'restart' or 'scratch'.\n"
+            f"Received: {training_mode}"
+        )
+
+    print()
+    print(f"MACE training mode: {training_mode}")
+
+    work = (
+        attempt_dir
+        / "mace_work"
+    )
+
+    work.mkdir(
+        parents=True,
+        exist_ok=True,
     )
 
     candidate_checkpoints = (
@@ -3340,66 +3423,84 @@ def main():
         / "checkpoints"
     )
 
-    if not candidate_checkpoints.exists():
+    if training_mode == "restart":
 
-        shutil.copytree(
-            source_checkpoint_dir,
-            candidate_checkpoints,
+        if not candidate_checkpoints.exists():
+            candidate_checkpoints.mkdir(
+                parents=True,
+                exist_ok=True,
+            )
+
+        selected_source_copy = (
+            candidate_checkpoints
+            / source_checkpoint.name
         )
 
-        print(
-            "Copied source checkpoints "
-            "to candidate work directory."
-        )
+        if not list(candidate_checkpoints.glob("*.pt")):
+
+            shutil.copy2(
+                source_checkpoint,
+                selected_source_copy,
+            )
+
+            print(
+                "Copied selected source checkpoint "
+                "to candidate work directory:"
+            )
+            print(f"  {selected_source_copy}")
+
+        else:
+
+            print(
+                "Existing candidate checkpoints preserved "
+                "for restart/timeout continuation."
+            )
+
+            for checkpoint_file in sorted(
+                candidate_checkpoints.glob("*.pt")
+            ):
+                print(f"  {checkpoint_file.name}")
 
     else:
 
-        existing = list(
-            candidate_checkpoints.glob(
-                "*.pt"
-            )
-        )
-
-        if not existing:
-
-            raise SystemExit(
-                "Candidate checkpoint directory "
-                "exists but contains no .pt files:\n"
-                f"{candidate_checkpoints}"
-            )
+        if candidate_checkpoints.exists():
+            shutil.rmtree(candidate_checkpoints)
 
         print(
-            "Existing candidate checkpoints preserved."
+            "Scratch mode selected: no source checkpoint "
+            "will be used."
         )
 
     candidate = (
         f"{source}_candidate_{attempt_id}"
     )
 
-    run_command(
-        [
-            sys.executable,
-            str(
-                ROOT
-                / "train_mace.py"
-            ),
-            "--train",
-            str(training_path),
-            "--valid",
-            str(validation_set),
-            "--name",
-            candidate,
-            "--work-dir",
-            str(work),
-            "--device",
-            config[
-                "mace"
-            ][
-                "device"
-            ],
-            "--restart",
-        ]
-    )
+    train_command = [
+        sys.executable,
+        str(
+            ROOT
+            / "train_mace.py"
+        ),
+        "--train",
+        str(training_path),
+        "--valid",
+        str(validation_set),
+        "--name",
+        candidate,
+        "--work-dir",
+        str(work),
+        "--device",
+        config[
+            "mace"
+        ][
+            "device"
+        ],
+    ]
+
+    if training_mode == "restart":
+        train_command.append("--restart")
+
+    run_command(train_command)
 
     # --------------------------------------------------------
     # STEP 10
@@ -3413,53 +3514,77 @@ def main():
     )
     print("=" * 70)
 
-    candidate_model_source = (
-        work
-        / f"{candidate}.model"
+    exact_candidates = [
+        work / f"{candidate}.model",
+        work / "checkpoints" / f"{candidate}.model",
+    ]
+
+    candidate_model_source = next(
+        (
+            path
+            for path in exact_candidates
+            if path.exists()
+        ),
+        None,
     )
-    
-    if not candidate_model_source.exists():
-    
-        raise SystemExit(
-            "MACE did not produce the expected "
-            "candidate model:\n"
-            f"{candidate_model_source}\n\n"
-            "Available .model files are:\n"
-            +
-            "\n".join(
-                str(path)
-                for path in sorted(
-                    work.rglob("*.model")
+
+    if candidate_model_source is None:
+
+        model_candidates = [
+            path
+            for path in sorted(
+                work.rglob("*.model")
+            )
+            if (
+                candidate in path.stem
+                and not path.name.endswith("_compiled.model")
+                and not path.name.endswith("_stagetwo.model")
+            )
+        ]
+
+        if len(model_candidates) == 1:
+            candidate_model_source = model_candidates[0]
+
+        elif len(model_candidates) > 1:
+
+            checkpoint_candidates = [
+                path
+                for path in model_candidates
+                if path.parent == (work / "checkpoints")
+            ]
+
+            if len(checkpoint_candidates) == 1:
+                candidate_model_source = checkpoint_candidates[0]
+            else:
+                raise SystemExit(
+                    "More than one possible candidate MACE model "
+                    "was found. The workflow will not guess.\n\n"
+                    +
+                    "\n".join(
+                        f"  {path}"
+                        for path in model_candidates
+                    )
+                )
+
+        else:
+
+            raise SystemExit(
+                "MACE did not produce a candidate model.\n\n"
+                f"Expected candidate name containing: {candidate}\n"
+                f"Work directory: {work}\n\n"
+                "Available .model files are:\n"
+                +
+                "\n".join(
+                    str(path)
+                    for path in sorted(
+                        work.rglob("*.model")
+                    )
                 )
             )
-        )
-    
+
     print()
-    print(
-        "MACE-selected candidate model:"
-    )
-    print(
-        f"  {candidate_model_source}"
-    )
-
-    #candidates = list(
-    #    work.rglob(
-    #        "*.model"
-    #    )
-    #)
-
-    #if not candidates:
-
-    #    raise SystemExit(
-    #        "No candidate .model file found "
-    #        "after MACE training."
-    #    )
-
-    #candidate_model_source = max(
-    #    candidates,
-    #    key=lambda path:
-    #        path.stat().st_mtime,
-    #)
+    print("MACE-selected candidate model:")
+    print(f"  {candidate_model_source}")
 
     candidate_model = (
         attempt_dir
@@ -3704,6 +3829,9 @@ def main():
 
         "source_epoch":
             source_epoch,
+
+        "training_mode":
+            training_mode,
 
         "candidate":
             candidate,

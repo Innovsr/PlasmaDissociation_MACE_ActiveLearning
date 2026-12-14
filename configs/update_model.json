@@ -1,5 +1,9 @@
 {
-    "source_model": "existing_data_HFC236ea_002",
+    "source": {
+        "model_path": "/scratch-calder/users/lgjs798/HFC236ea_model_2000/02_model_update/attempt_004/model/model.model"
+    },
+
+    "training_mode": "restart",
 
     "environment": {
         "conda_env": "mace_env",
