@@ -3413,24 +3413,53 @@ def main():
     )
     print("=" * 70)
 
-    candidates = list(
-        work.rglob(
-            "*.model"
-        )
+    candidate_model_source = (
+        work
+        / f"{candidate}.model"
     )
-
-    if not candidates:
-
+    
+    if not candidate_model_source.exists():
+    
         raise SystemExit(
-            "No candidate .model file found "
-            "after MACE training."
+            "MACE did not produce the expected "
+            "candidate model:\n"
+            f"{candidate_model_source}\n\n"
+            "Available .model files are:\n"
+            +
+            "\n".join(
+                str(path)
+                for path in sorted(
+                    work.rglob("*.model")
+                )
+            )
         )
-
-    candidate_model_source = max(
-        candidates,
-        key=lambda path:
-            path.stat().st_mtime,
+    
+    print()
+    print(
+        "MACE-selected candidate model:"
     )
+    print(
+        f"  {candidate_model_source}"
+    )
+
+    #candidates = list(
+    #    work.rglob(
+    #        "*.model"
+    #    )
+    #)
+
+    #if not candidates:
+
+    #    raise SystemExit(
+    #        "No candidate .model file found "
+    #        "after MACE training."
+    #    )
+
+    #candidate_model_source = max(
+    #    candidates,
+    #    key=lambda path:
+    #        path.stat().st_mtime,
+    #)
 
     candidate_model = (
         attempt_dir
